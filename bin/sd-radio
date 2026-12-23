@@ -1,0 +1,1266 @@
+#!/usr/bin/env python3
+"""sd-radio — SnapDock's internet radio player (mpv + yt-dlp, Python standard library only).
+
+  sd-radio now [--station ID]     what the station is playing now and next (JSON)
+  sd-radio play [--live] [--auto] [--station ID]
+                                  start playing (at the right point of the current track);
+                                  --live re-syncs an already running player to the schedule;
+                                  --auto does nothing unless settings.json says radio.auto is true
+  sd-radio pause | toggle | stop
+  sd-radio volume <0-100>
+  sd-radio mute [on|off]          mute / unmute
+  sd-radio status                 JSON: playing, paused, volume, muted, station, track, elapsed, dur, next
+  sd-radio stations               the station list (JSON)
+  sd-radio size [s|m|l]           the Radio card's layout: s compact bar, m controls + picker, l genre browser + queues
+  sd-radio genres                 genre -> station ids, in 1upradio.com's order (JSON)
+  sd-radio save [ID title…]       save the song playing now (again = un-save) / sd-radio saved lists them
+  sd-radio station <ID>           choose a station (restarts the player when it is playing)
+  sd-radio open                   open the station's web page
+  sd-radio active on|off|beat     the Radio card says it is open / closed (see below)
+  sd-radio active                 JSON: which clients the supervisor sees right now
+  sd-radio auto                   start playing ONLY when settings.json says radio.auto is true
+  sd-radio idle                   the idle timeout in seconds (SD_RADIO_IDLE overrides; default 300)
+  sd-radio --supervise            (internal) the one supervisor process
+
+Stations: ~/.config/snapdock/radio.json  { "stations": [ { "id", "name", "kind", "url", "logo", "site" } ] }
+  kind "1up-schedule": the station publishes a schedule (schedule.json) of YouTube videos; the
+                       player works out the current one and starts it at the right second, then
+                       moves on to the next one by itself.
+  kind "stream":       a plain audio stream address; mpv plays it directly.
+1UP Radio is built in and always first. The schedule is cached for ten minutes in
+~/.local/state/snapdock/radio-schedule.json (XDG_STATE_HOME aware).
+
+3.2.2 — the radio must never play by itself
+  One supervisor only. Its pid is in ~/.local/state/snapdock/radio.pid and it holds an flock on
+  ~/.local/state/snapdock/radio.lock, so a second supervisor exits immediately instead of
+  stacking up another copy that restarts the stream later.
+  `stop` kills the supervisor AND the player/stream (SIGTERM, SIGKILL after a short grace), removes
+  the pidfile, the socket and the open-marker: nothing is left that could bring the music back.
+  The supervisor keeps the stream alive ONLY while somebody has the radio open:
+    * the Radio card sends `active on` when it opens, `active on` again every 20 s as a heartbeat
+      while it stays open, and `active off` when it closes (shell/widgets/Radio.qml);
+    * the floating player window (chromium, class snapdock-radio) is seen through `hyprctl clients`.
+  With no client at all for SD_RADIO_IDLE seconds (default 300) — or as soon as its marker is
+  taken away — it stops the player, removes its pidfile and exits for good.
+  radio.auto (settings.json, default false) is the only way playback can start without a person
+  pressing play.
+"""
+# --- SECURITY: test hooks are inert in an installed copy. The environment variables below exist only so the test-suite can point this tool at a fake
+# server, a fake tool or a temp folder. In the INSTALLED package (/usr/share/snapdock) they are removed before anything reads them, so nothing that can
+# set the dock's environment (a poisoned environment.d file, a user unit) can redirect a request, swap a tool for another program or change what runs.
+import os as _os
+if _os.path.realpath(__file__).startswith("/usr/share/snapdock/"):
+    for _k in [k for k in _os.environ if k.startswith(("SD_", "SNAPDOCK_ALARMS_", "SNAPDOCK_STORE", "SNAPDOCK_STATE", "SNAPDOCK_CATALOG")) or k in ("WHISPER_CLI", "GGML_BACKEND_PATH", "LANMOUSE_BIN", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "PYTHONHTTPSVERIFY")]:
+        del _os.environ[_k]
+
+import json, os, signal, socket, subprocess, sys, time, urllib.request, shutil, fcntl, re
+
+HOME = os.path.expanduser("~")
+CONF = os.path.join(os.environ.get("XDG_CONFIG_HOME", HOME + "/.config"), "snapdock")
+STATE = os.path.join(os.environ.get("XDG_STATE_HOME", HOME + "/.local/state"), "snapdock")
+RUN = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+SOCK = os.path.join(RUN, "snapdock-radio.sock")
+PIDFILE = os.path.join(STATE, "radio.pid")               # the one supervisor
+LOCKFILE = os.path.join(STATE, "radio.lock")             # flock: exactly one supervisor
+ACTIVEF = os.path.join(STATE, "radio-active.json")       # who has the radio open (card / explicit play)
+STATEFILE = os.path.join(STATE, "radio-state.json")      # station, volume, muted (what the user chose)
+NOWFILE = os.path.join(STATE, "radio-now.json")          # written by the supervisor: the track mpv plays
+LOG = os.path.join(STATE, "radio.log")
+CACHE_SECS = 600
+NEXT_N = 6               # up next entries the Large player shows
+
+IDLE_DEFAULT = 300       # no client for five minutes -> the supervisor stops and exits
+STARTUP_GRACE = 2.0      # a freshly spawned supervisor is never killed by its own first check
+KILL_GRACE = 3.0         # `stop`: SIGTERM first, SIGKILL after this many seconds
+PLAY_LEASE = "play"      # an explicit `play` counts as a client for at most one idle window
+
+SITE = "https://1upradio.com/"
+# The 1upradio.com station picker (its stations.js), mirrored: genre -> stations. Every station
+# publishes a schedule of YouTube videos in the same format, so they all play through the same
+# engine. "Trap" is listed by the site as coming soon and is shown here, but cannot be played.
+GENRES = [
+    {"id": "electronic", "name": "Electronic"},
+    {"id": "hiphop", "name": "Hip hop & R&B"},
+    {"id": "reggae", "name": "Reggae & dub"},
+    {"id": "freestyle", "name": "Freestyle \u00b7 80s \u00b7 90s"},
+]
+# generated from 1upradio.com stations.js by tools/gen-radio-stations.py (open stations only); reviewed data, never fetched or executed at run time
+# (id, name, short name, schedule file, tagline, description, art file, family parent id or '', genre id)
+SITE_STATIONS = [
+    ('1up', '1UP Radio', '1UP Radio', 'schedule.json', 'Keep the volume up', 'The main station: deep house, melodic, electronic, all day', 'assets/logo.png', '', 'electronic'),
+    ('cultureshock', 'Culture Shock', 'Culture Shock', 'schedule-culture.json', 'Roots · reggae · dub', 'Roots reggae and dub, all day', 'assets/cultureshock.svg', '', 'reggae'),
+    ('vault', 'The Vault', 'The Vault', 'schedule-hiphopvinyl.json', 'Hip hop vinyl · underground · boom bap', 'Hip hop vinyl: 90s underground demos, boom bap archives, digging in the crates', 'assets/vault-art.png', '', 'hiphop'),
+    ('movement', 'The Movement', 'The Movement', 'schedule-movement.json', 'House · Afro', 'Hand-selected house and Afro tracks', 'assets/movement-art.png', '', 'electronic'),
+    ('citycult', 'City Culture', 'City Culture', 'schedule-playground.json', 'Hip hop · dancehall · afro · R&B', 'Hip hop, R&B and dancehall party mix', 'assets/city-culture-art.png', '', 'hiphop'),
+    ('tdot6', 'T.DOT 6', 'T.DOT 6', 'schedule-tdot6.json', 'Toronto · R&B · late night', 'All Toronto music: slow, late-night R&B and rap', 'assets/tdot6-art.png', '', 'hiphop'),
+    ('tdot6dark', 'T.DOT 6 · Dark R&B', 'Dark R&B', 'schedule-tdot6dark.json', 'Dark R&B', 'T.DOT 6, the dark R&B sound: The Weeknd, PARTYNEXTDOOR, dvsn, Majid Jordan and more', 'assets/tdot6-art.png', 'tdot6', 'hiphop'),
+    ('tdot6after', 'T.DOT 6 · After Hours', 'After Hours', 'schedule-tdot6after.json', 'After Hours', 'T.DOT 6, late night: the moodiest tracks, slow and dark', 'assets/tdot6-art.png', 'tdot6', 'hiphop'),
+    ('tdot6slow', 'T.DOT 6 · Slow Jams', 'Slow Jams', 'schedule-tdot6slow.json', 'Slow Jams', 'T.DOT 6, slow jams: Drake and mellow Toronto R&B', 'assets/tdot6-art.png', 'tdot6', 'hiphop'),
+    ('tdot6old', 'T.DOT 6 · Old School Toronto', 'Old School Toronto', 'schedule-tdot6old.json', 'Old School Toronto', 'T.DOT 6, old school Toronto R&B and soul', 'assets/tdot6-art.png', 'tdot6', 'hiphop'),
+    ('tdot6hh', 'T.DOT 6 · 90s & 2000s Hip Hop', '90s & 2000s Hip Hop', 'schedule-tdot6hh.json', 'Toronto hip hop · 90s & 2000s', 'T.DOT 6, 90s and early 2000s Toronto hip hop', 'assets/tdot6-art.png', 'tdot6', 'hiphop'),
+    ('tdot6wing', 'T.DOT 6 · Night Owl', 'Night Owl', 'schedule-tdot6wing.json', 'Night Owl · the OVO sound', 'T.DOT 6, Night Owl: every OVO Sound artist - Drake, PARTYNEXTDOOR, Majid Jordan, dvsn, Roy Woods, Baka Not Nice, Popcaan', 'assets/tdot6-art.png', 'tdot6', 'hiphop'),
+    ('tdot6trap', 'T.DOT 6 · Six Side', 'Six Side', 'schedule-tdot6trap.json', 'Toronto hip hop · trap', 'T.DOT 6, Six Side: new Toronto hip hop and trap', 'assets/tdot6-art.png', 'tdot6', 'hiphop'),
+    ('tdot6roots', 'T.DOT 6 · Roots Reggae', 'Roots Reggae', 'schedule-tdot6roots.json', 'Toronto reggae · roots', 'T.DOT 6, Toronto reggae and dancehall: Leroy Sibbles, Snow, Messenjah, Kardinal Offishall and more', 'assets/tdot6-art.png', 'tdot6', 'hiphop'),
+    ('tdot6wing42', 'T.DOT 6 · Track 42', 'Track 42', 'schedule-tdot6wing42.json', 'Track 42 · the radio set', 'T.DOT 6, Track 42: the songs the DJs played on the OVO radio shows, Drake, Lil Baby, UK drill, Amapiano and more', 'assets/tdot6-art.png', 'tdot6', 'hiphop'),
+    ('portal', 'The Portal', 'The Portal', 'schedule-portal.json', 'Every beat · every genre', 'Every genre, one door: house, tech house, techno, bass, drum & bass and more, straight from the charts', 'assets/portal-art.png', '', 'electronic'),
+    ('pgpeaktechno', 'Portal · Techno · Peak Time', 'Techno · Peak Time', 'schedule-pgpeaktechno.json', 'Techno · Peak Time', 'The Portal, Techno · Peak Time chart only', 'assets/portal-art.png', 'portal', 'electronic'),
+    ('pgrawtechno', 'Portal · Techno · Raw & Hypnotic', 'Techno · Raw & Hypnotic', 'schedule-pgrawtechno.json', 'Techno · Raw & Hypnotic', 'The Portal, Techno · Raw & Hypnotic chart only', 'assets/portal-art.png', 'portal', 'electronic'),
+    ('pghardtechno', 'Portal · Hard Techno', 'Hard Techno', 'schedule-pghardtechno.json', 'Hard Techno', 'The Portal, Hard Techno chart only', 'assets/portal-art.png', 'portal', 'electronic'),
+    ('pgtechhouse', 'Portal · Tech House', 'Tech House', 'schedule-pgtechhouse.json', 'Tech House', 'The Portal, Tech House chart only', 'assets/portal-art.png', 'portal', 'electronic'),
+    ('pgdeephouse', 'Portal · Deep House', 'Deep House', 'schedule-pgdeephouse.json', 'Deep House', 'The Portal, Deep House chart only', 'assets/portal-art.png', 'portal', 'electronic'),
+    ('pgminimal', 'Portal · Minimal / Deep Tech', 'Minimal / Deep Tech', 'schedule-pgminimal.json', 'Minimal / Deep Tech', 'The Portal, Minimal / Deep Tech chart only', 'assets/portal-art.png', 'portal', 'electronic'),
+    ('pgmelodic', 'Portal · Melodic House & Techno', 'Melodic House & Techno', 'schedule-pgmelodic.json', 'Melodic House & Techno', 'The Portal, Melodic House & Techno chart only', 'assets/portal-art.png', 'portal', 'electronic'),
+    ('pgprogressive', 'Portal · Progressive House', 'Progressive House', 'schedule-pgprogressive.json', 'Progressive House', 'The Portal, Progressive House chart only', 'assets/portal-art.png', 'portal', 'electronic'),
+    ('pgafro', 'Portal · Afro House', 'Afro House', 'schedule-pgafro.json', 'Afro House', 'The Portal, Afro House chart only', 'assets/portal-art.png', 'portal', 'electronic'),
+    ('pgorganic', 'Portal · Organic House', 'Organic House', 'schedule-pgorganic.json', 'Organic House', 'The Portal, Organic House chart only', 'assets/portal-art.png', 'portal', 'electronic'),
+    ('pgdnb', 'Portal · Drum & Bass', 'Drum & Bass', 'schedule-pgdnb.json', 'Drum & Bass', 'The Portal, Drum & Bass chart only', 'assets/portal-art.png', 'portal', 'electronic'),
+    ('pgukg', 'Portal · UK Garage / Bassline', 'UK Garage / Bassline', 'schedule-pgukg.json', 'UK Garage / Bassline', 'The Portal, UK Garage / Bassline chart only', 'assets/portal-art.png', 'portal', 'electronic'),
+    ('pgindiedance', 'Portal · Indie Dance', 'Indie Dance', 'schedule-pgindiedance.json', 'Indie Dance', 'The Portal, Indie Dance chart only', 'assets/portal-art.png', 'portal', 'electronic'),
+    ('pgnudisco', 'Portal · Nu Disco / Disco', 'Nu Disco / Disco', 'schedule-pgnudisco.json', 'Nu Disco / Disco', 'The Portal, Nu Disco / Disco chart only', 'assets/portal-art.png', 'portal', 'electronic'),
+    ('pgamapiano', 'Portal · Amapiano', 'Amapiano', 'schedule-pgamapiano.json', 'Amapiano', 'The Portal, Amapiano chart only', 'assets/portal-art.png', 'portal', 'electronic'),
+    ('pghouse', 'Portal · House', 'House', 'schedule-pghouse.json', 'House', 'The Portal, House chart only', 'assets/portal-art.png', 'portal', 'electronic'),
+    ('pgbasshouse', 'Portal · Bass House', 'Bass House', 'schedule-pgbasshouse.json', 'Bass House', 'The Portal, Bass House chart only', 'assets/portal-art.png', 'portal', 'electronic'),
+    ('pgfunky', 'Portal · Funky House', 'Funky House', 'schedule-pgfunky.json', 'Funky House', 'The Portal, Funky House chart only', 'assets/portal-art.png', 'portal', 'electronic'),
+    ('pgbrazilian', 'Portal · Brazilian Funk', 'Brazilian Funk', 'schedule-pgbrazilian.json', 'Brazilian Funk', 'The Portal, Brazilian Funk chart only', 'assets/portal-art.png', 'portal', 'electronic'),
+    ('pglatinelec', 'Portal · Latin Electronic', 'Latin Electronic', 'schedule-pglatinelec.json', 'Latin Electronic', 'The Portal, Latin Electronic chart only', 'assets/portal-art.png', 'portal', 'electronic'),
+    ('pgafrican', 'Portal · African', 'African', 'schedule-pgafrican.json', 'African', 'The Portal, African chart only', 'assets/portal-art.png', 'portal', 'electronic'),
+    ('pgcaribbean', 'Portal · Caribbean', 'Caribbean', 'schedule-pgcaribbean.json', 'Caribbean', 'The Portal, Caribbean chart only', 'assets/portal-art.png', 'portal', 'electronic'),
+    ('pgcountry', 'Portal · Country', 'Country', 'schedule-pgcountry.json', 'Country', 'The Portal, Country chart only', 'assets/portal-art.png', 'portal', 'electronic'),
+    ('pghiphop', 'Portal · Hip-Hop', 'Hip-Hop', 'schedule-pghiphop.json', 'Hip-Hop', 'The Portal, Hip-Hop chart only', 'assets/portal-art.png', 'portal', 'electronic'),
+    ('pglatin', 'Portal · Latin', 'Latin', 'schedule-pglatin.json', 'Latin', 'The Portal, Latin chart only', 'assets/portal-art.png', 'portal', 'electronic'),
+    ('pgrock', 'Portal · Rock', 'Rock', 'schedule-pgrock.json', 'Rock', 'The Portal, Rock chart only', 'assets/portal-art.png', 'portal', 'electronic'),
+    ('pgdjtools', 'Portal · DJ Tools', 'DJ Tools', 'schedule-pgdjtools.json', 'DJ Tools · Edits · Acapellas', 'The Portal, DJ Tools chart only: acapellas, DJ edits and tools', 'assets/portal-art.png', 'portal', 'electronic'),
+    ('pgoff100', 'Portal · Off 100', 'Off 100', 'schedule-pgoff100.json', 'Off 100 · dropped from the charts', 'The Portal, Off 100: every song that dropped off a Beatport Top 100 chart, any genre', 'assets/portal-art.png', 'portal', 'electronic'),
+    ('pgfresh', 'Portal · Fresh New Drops', 'Fresh New Drops', 'schedule-pgfresh.json', 'Fresh New Drops · just uploaded', 'The Portal, Fresh New Drops: the newest tracks just uploaded to Beatport, every genre', 'assets/portal-art.png', 'portal', 'electronic'),
+    ('pgtrance', 'Portal · Trance (Main Floor)', 'Trance (Main Floor)', 'schedule-pgtrance.json', 'Trance (Main Floor)', 'The Portal, Trance (Main Floor) chart only', 'assets/portal-art.png', 'portal', 'electronic'),
+    ('pgrawtrance', 'Portal · Trance (Raw / Deep / Hypnotic)', 'Trance (Raw / Deep / Hypnotic)', 'schedule-pgrawtrance.json', 'Trance (Raw / Deep / Hypnotic)', 'The Portal, Trance (Raw / Deep / Hypnotic) chart only', 'assets/portal-art.png', 'portal', 'electronic'),
+    ('pgdubstep', 'Portal · Dubstep', 'Dubstep', 'schedule-pgdubstep.json', 'Dubstep', 'The Portal, Dubstep chart only', 'assets/portal-art.png', 'portal', 'electronic'),
+    ('pgbassclub', 'Portal · Bass / Club', 'Bass / Club', 'schedule-pgbassclub.json', 'Bass / Club', 'The Portal, Bass / Club chart only', 'assets/portal-art.png', 'portal', 'electronic'),
+    ('pgbreaks', 'Portal · Breaks / Breakbeat / UK Bass', 'Breaks / Breakbeat / UK Bass', 'schedule-pgbreaks.json', 'Breaks / Breakbeat / UK Bass', 'The Portal, Breaks / Breakbeat / UK Bass chart only', 'assets/portal-art.png', 'portal', 'electronic'),
+    ('pgdeepdub', 'Portal · 140 / Deep Dubstep / Grime', '140 / Deep Dubstep / Grime', 'schedule-pgdeepdub.json', '140 / Deep Dubstep / Grime', 'The Portal, 140 / Deep Dubstep / Grime chart only', 'assets/portal-art.png', 'portal', 'electronic'),
+    ('pgtrap', 'Portal · Trap / Future Bass', 'Trap / Future Bass', 'schedule-pgtrap.json', 'Trap / Future Bass', 'The Portal, Trap / Future Bass chart only', 'assets/portal-art.png', 'portal', 'electronic'),
+    ('pgjackin', 'Portal · Jackin House', 'Jackin House', 'schedule-pgjackin.json', 'Jackin House', 'The Portal, Jackin House chart only', 'assets/portal-art.png', 'portal', 'electronic'),
+    ('pgelectro', 'Portal · Electro (Classic / Detroit / Modern)', 'Electro (Classic / Detroit / Modern)', 'schedule-pgelectro.json', 'Electro (Classic / Detroit / Modern)', 'The Portal, Electro (Classic / Detroit / Modern) chart only', 'assets/portal-art.png', 'portal', 'electronic'),
+    ('pgpsy', 'Portal · Psy-Trance', 'Psy-Trance', 'schedule-pgpsy.json', 'Psy-Trance', 'The Portal, Psy-Trance chart only', 'assets/portal-art.png', 'portal', 'electronic'),
+    ('pgharddance', 'Portal · Hard Dance / Hardcore / Neo Rave', 'Hard Dance / Hardcore / Neo Rave', 'schedule-pgharddance.json', 'Hard Dance / Hardcore / Neo Rave', 'The Portal, Hard Dance / Hardcore / Neo Rave chart only', 'assets/portal-art.png', 'portal', 'electronic'),
+    ('pgelectronica', 'Portal · Electronica', 'Electronica', 'schedule-pgelectronica.json', 'Electronica', 'The Portal, Electronica chart only', 'assets/portal-art.png', 'portal', 'electronic'),
+    ('pgambient', 'Portal · Ambient / Experimental', 'Ambient / Experimental', 'schedule-pgambient.json', 'Ambient / Experimental', 'The Portal, Ambient / Experimental chart only', 'assets/portal-art.png', 'portal', 'electronic'),
+    ('pgdowntempo', 'Portal · Downtempo', 'Downtempo', 'schedule-pgdowntempo.json', 'Downtempo', 'The Portal, Downtempo chart only', 'assets/portal-art.png', 'portal', 'electronic'),
+    ('pgpop', 'Portal · Pop', 'Pop', 'schedule-pgpop.json', 'Pop', 'The Portal, Pop chart only', 'assets/portal-art.png', 'portal', 'electronic'),
+    ('pgrnb', 'Portal · R&B', 'R&B', 'schedule-pgrnb.json', 'R&B', 'The Portal, R&B chart only', 'assets/portal-art.png', 'portal', 'electronic'),
+    ('pgmainstage', 'Portal · Mainstage', 'Mainstage', 'schedule-pgmainstage.json', 'Mainstage', 'The Portal, Mainstage chart only', 'assets/portal-art.png', 'portal', 'electronic'),
+    ('pgdancepop', 'Portal · Dance / Pop', 'Dance / Pop', 'schedule-pgdancepop.json', 'Dance / Pop', 'The Portal, Dance / Pop chart only', 'assets/portal-art.png', 'portal', 'electronic'),
+    ('pgindietech', 'Portal · Indie Tech', 'Indie Tech', 'schedule-pgindietech.json', 'Indie Tech', 'The Portal, Indie Tech chart only', 'assets/portal-art.png', 'portal', 'electronic'),
+    ('pgall', 'Portal · All Genres', 'All Genres', 'schedule-pgall.json', 'All genres', 'The Portal, every genre chart in one mix, commercial included', 'assets/portal-art.png', 'portal', 'electronic'),
+    ('pgcomm', 'Portal · Commercial', 'Commercial', 'schedule-pgcomm.json', 'Commercial', 'The Portal, the commercial side: dance / pop, funky house, house, bass house and indie tech', 'assets/portal-art.png', 'portal', 'electronic'),
+    ('freestyle', 'Freestyle', 'Freestyle', 'schedule-freestyle.json', 'Freestyle · 80s · 90s', 'The best 80s and 90s freestyle: Miami, Latin and club classics', 'assets/freestyle-art.png', '', 'freestyle'),
+]
+
+
+def _b(sid, name, short, sched, tag, sub, art, family, genre):
+    return {"id": sid, "name": name, "short": short, "kind": "1up-schedule", "genre": genre, "url": SITE + sched, "site": SITE + "?station=" + sid,
+            "logo": SITE + art, "tagline": tag, "sub": sub, "soon": False, "family": family}
+BUILTIN = [_b(*r) for r in SITE_STATIONS]
+# If the station moves its schedule feed again, fallbacks are tried in order
+# before giving up (and falling back to the last cached schedule).
+SCHEDULE_FALLBACKS = {
+    "1up": [
+        "https://1upradio.com/schedule.json",
+        "https://billylegal.github.io/1upradio/schedule.json",
+    ],
+}
+ARTDIR = os.path.join(STATE, "art")
+SAVEDF = os.path.join(STATE, "radio-saved.json")
+
+
+def read_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def write_json(path, data):
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(data, f)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def out(data):
+    print(json.dumps(data))
+
+
+def idle_secs():
+    """the idle timeout: SD_RADIO_IDLE wins (tests), otherwise the 300 s production default."""
+    try:
+        v = int(float(os.environ.get("SD_RADIO_IDLE") or IDLE_DEFAULT))
+    except Exception:
+        v = IDLE_DEFAULT
+    return max(1, v)
+
+
+ART_MAX = 3_000_000                # a station picture is a logo; anything bigger is not one
+
+
+def _art_ok(path):
+    """a complete picture: a PNG must end with its IEND chunk and start with the PNG signature; SVG must close its tag. Anything else is kept only if non-empty."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(16)
+            f.seek(0, 2)
+            n = f.tell()
+            f.seek(max(0, n - 16))
+            tail = f.read(16)
+    except OSError:
+        return False
+    if head.startswith(b"\x89PNG"):
+        return b"IEND" in tail
+    if head.lstrip().startswith((b"<svg", b"<?xml")):
+        return b"</svg>" in tail or b"</svg>" in open(path, "rb").read()[-200:]
+    return n > 0
+
+
+def _art(s, budget=[3]):
+    """the station's logo as a local file (fetched once, in the background); '' until it is there.
+    Sub-channels share their family's picture, so the file is named after the PICTURE, not the station: ten downloads, not seventy.
+    At most a few new downloads are started per call and a marker stops the same one being started again within a minute."""
+    logo = s.get("logo", "")
+    if not logo.startswith("http"):
+        return logo
+    base = os.path.basename(logo.split("?")[0])
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,60}", base):
+        return ""
+    path = os.path.join(ARTDIR, base)
+    if os.path.exists(path) and os.path.getsize(path) > 0:
+        if _art_ok(path):
+            return path
+        try:
+            os.unlink(path)               # a cut-off or damaged picture (an earlier size cap sliced two of them): fetch it again
+        except OSError:
+            return ""
+    try:
+        os.makedirs(ARTDIR, exist_ok=True)
+        mark = path + ".pending"
+        if os.path.exists(mark) and time.time() - os.path.getmtime(mark) < 60:
+            return ""
+        if budget[0] <= 0:
+            return ""
+        budget[0] -= 1
+        open(mark, "w").close()
+        subprocess.Popen([sys.executable, "-c",
+                          "import sys,os,urllib.request;d=urllib.request.urlopen(urllib.request.Request(sys.argv[1],headers={'User-Agent':'SnapDock radio'}),timeout=15).read(%d);\nif len(d)>%d: sys.exit(1)\nopen(sys.argv[2]+'.part','wb').write(d);os.replace(sys.argv[2]+'.part',sys.argv[2])" % (ART_MAX + 1, ART_MAX),
+                          logo, path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except Exception:
+        pass
+    return ""
+
+
+def stations():
+    user = read_json(os.path.join(CONF, "radio.json"), {}).get("stations", [])
+    seen, lst = set(), []
+    for s in BUILTIN + [u for u in user if isinstance(u, dict) and u.get("id") and u.get("url")]:
+        if s["id"] in seen:
+            continue
+        seen.add(s["id"])
+        lst.append({"id": s["id"], "name": s.get("name", s["id"]), "kind": s.get("kind", "stream"), "url": s["url"],
+                    "logo": _art(s), "site": s.get("site", ""), "tagline": s.get("tagline", ""),
+                    "genre": s.get("genre", "custom"), "sub": s.get("sub", ""), "soon": bool(s.get("soon")),
+                    "family": s.get("family", "") if isinstance(s.get("family", ""), str) else "", "short": s.get("short") or s.get("name", s["id"])})
+    return lst
+
+
+def genres():
+    """genre -> stations, in the site's order; user stations without a genre go under 'Your stations'"""
+    sts = stations()
+    out_ = []
+    known = {g["id"] for g in GENRES}
+    for g in GENRES + [{"id": "custom", "name": "Your stations"}]:
+        ids = [s["id"] for s in sts if (s["genre"] if s["genre"] in known else "custom") == g["id"]]
+        if ids:
+            out_.append({"id": g["id"], "name": g["name"], "stations": ids})
+    return out_
+
+
+def user_state():
+    st = read_json(STATEFILE, {})
+    st.setdefault("station", "1up")
+    st.setdefault("volume", 70)
+    st.setdefault("muted", False)
+    st.setdefault("size", "m")
+    return st
+
+
+def station(sid=None):
+    st = user_state()
+    want = sid or st["station"]
+    for s in stations():
+        if s["id"] == want:
+            return s
+    return stations()[0]
+
+
+def settings():
+    return read_json(os.path.join(CONF, "settings.json"), {})
+
+
+def radio_auto():
+    """radio.auto — OFF unless settings.json says otherwise (3.2.2: silence is the default)."""
+    s = settings()
+    if isinstance(s, dict) and "radio.auto" in s:
+        v = s.get("radio.auto")
+        if isinstance(v, str):
+            return v.strip().lower() in ("1", "true", "yes", "on")
+        return bool(v)
+    # settings.json unreadable as JSON? ask jq for the same key, same false default
+    jq = shutil.which("jq")
+    if jq and os.path.exists(os.path.join(CONF, "settings.json")):
+        try:
+            r = subprocess.run([jq, "-r", '.["radio.auto"] // false', os.path.join(CONF, "settings.json")],
+                               capture_output=True, text=True, timeout=3)
+            if r.returncode == 0:
+                return r.stdout.strip().lower() in ("1", "true", "yes", "on")
+        except Exception:
+            pass
+    return False
+
+
+def missing_tools():
+    if os.environ.get("SD_RADIO_PLAYER"):        # a stand-in player (tests) needs no mpv/yt-dlp
+        return []
+    return [t for t in ("mpv", "yt-dlp") if shutil.which(t) is None]
+
+
+# ------------------------------------------------------------------ who has the radio open
+def touch_active(channel="card"):
+    """mark a client as present right now (the Radio card heartbeat, or an explicit play)."""
+    d = read_json(ACTIVEF, {})
+    if not isinstance(d, dict):
+        d = {}
+    d[channel] = time.time()
+    write_json(ACTIVEF, d)
+
+
+def clear_active():
+    """the client said "I am closed": no card, no lease — the supervisor may exit at once."""
+    try:
+        os.unlink(ACTIVEF)
+    except Exception:
+        pass
+
+
+def active_channels():
+    d = read_json(ACTIVEF, {})
+    if not isinstance(d, dict):
+        d = {}
+    now, idle = time.time(), idle_secs()
+    res = {}
+    for key in ("card", PLAY_LEASE):
+        try:
+            ts = float(d.get(key) or 0)
+        except Exception:
+            ts = 0.0
+        res[key] = bool(ts) and (now - ts) <= idle
+        res[key + "_age"] = (now - ts) if ts else None
+    return res
+
+
+_HYPR = {"t": 0.0, "v": False}
+PLAYER_CLASS = re.compile(r"player\.html|snapdock-radio|1upradio", re.I)
+PLAYER_TITLE = re.compile(r"^(Radio [SML]|1UP Radio)$")
+
+
+def player_window_open():
+    """is the floating radio player window on screen? (read-only look at Hyprland's client list)"""
+    if os.environ.get("SD_RADIO_NO_HYPR"):
+        return False
+    now = time.time()
+    if now - _HYPR["t"] < 2.0:                  # cached: this runs twice a second otherwise
+        return _HYPR["v"]
+    _HYPR["t"] = now
+    _HYPR["v"] = False
+    if not shutil.which("hyprctl"):
+        return False
+    try:
+        r = subprocess.run(["hyprctl", "clients", "-j"], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=2)
+        clients = json.loads((r.stdout or b"[]").decode("utf-8", "replace") or "[]")
+    except Exception:
+        return False
+    if not isinstance(clients, list):
+        return False
+    for c in clients:
+        if not isinstance(c, dict):
+            continue
+        if PLAYER_CLASS.search(str(c.get("class") or "")) or PLAYER_TITLE.match(str(c.get("title") or "").strip()):
+            _HYPR["v"] = True
+            break
+    return _HYPR["v"]
+
+
+def client_reason():
+    """"card" / "play" / "player" while somebody has the radio open, "" when nobody does."""
+    a = active_channels()
+    if a.get("card"):
+        return "card"
+    if a.get(PLAY_LEASE):
+        return "play"
+    if player_window_open():
+        return "player"
+    return ""
+
+
+# ------------------------------------------------------------------ the schedule (1UP style)
+def cache_file(st):
+    return os.path.join(STATE, "radio-schedule.json" if st["id"] == "1up" else "radio-schedule-%s.json" % st["id"])
+
+
+def extend_loop(sched):
+    """The site (app.js) loops back over its last 40 songs when a schedule runs out. Do the same,
+    deterministically, so the station never goes silent and every listener stays in step."""
+    plays, delay = sched.get("plays") or [], sched.get("delay", 0)
+    if len(plays) < 5:
+        return sched
+    now = time.time()
+    end = plays[-1]["t"] + plays[-1].get("dur", 0)
+    if end + delay > now:
+        return sched
+    base, ext, t = plays[-40:], [], end
+    while t + delay < now + 3 * 3600:
+        for p in base:
+            q = dict(p)
+            q["t"] = t
+            t += p.get("dur", 0)
+            ext.append(q)
+    out_ = dict(sched)
+    out_["plays"] = plays + ext
+    out_["looped"] = True
+    return out_
+
+
+def schedule(st, force=False):
+    """the station's schedule (with the out-of-schedule loop applied)."""
+    if st.get("soon") or not st.get("url"):
+        return None, "%s is coming soon" % st.get("name", "This station")
+    d, p = _schedule(st, force)
+    return (extend_loop(d) if d else d), p
+
+
+def _schedule(st, force=False):
+    """the station's schedule, from the cache when it is younger than ten minutes."""
+    path = cache_file(st)
+    data = read_json(path, None)
+    fresh = data is not None and time.time() - os.path.getmtime(path) < CACHE_SECS if os.path.exists(path) else False
+    if fresh and not force:
+        return data, ""
+    candidates = [st["url"]] + [u for u in SCHEDULE_FALLBACKS.get(st["id"], []) if u != st["url"]]
+    last = ""
+    for url in candidates:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "SnapDock radio"})
+            with urllib.request.urlopen(req, timeout=15) as r:
+                new = json.loads(r.read().decode())
+            if not isinstance(new.get("plays"), list):
+                raise ValueError("no plays")
+            write_json(path, new)
+            return new, ""
+        except Exception as e:
+            last = "%s: %s" % (url, type(e).__name__)
+    if data is not None:
+        return data, "Showing the last schedule (%s)" % last
+    return None, "Can't reach the station (%s)" % last
+
+
+def split_title(title):
+    if " - " in title:
+        a, b = title.split(" - ", 1)
+        return a.strip(), b.strip()
+    return "", title.strip()
+
+
+def track_json(p, delay, now=None):
+    a, t = split_title(p.get("title", ""))
+    start = p["t"] + delay
+    d = {"id": p.get("id", ""), "title": t, "artist": a, "name": p.get("title", ""), "dur": p.get("dur", 0), "start": start,
+         "url": "https://www.youtube.com/watch?v=" + p.get("id", "")}
+    if now is not None:
+        d["elapsed"] = max(0, int(now - start))
+    return d
+
+
+def current_and_next(sched, count=3, now=None):
+    """the play that is on right now (t + delay <= now < t + delay + dur) and the next few."""
+    now = time.time() if now is None else now
+    delay = sched.get("delay", 0)
+    plays = sched.get("plays", [])
+    cur, idx = None, -1
+    for i, p in enumerate(plays):
+        s = p["t"] + delay
+        if s <= now < s + p.get("dur", 0):
+            cur, idx = p, i
+            break
+        if s > now:
+            idx = i - 1
+            break
+    nxt = [p for p in plays[idx + 1:idx + 1 + count] if p["t"] + delay > now] if idx >= -1 else []
+    if cur is None and idx >= 0 and idx + 1 < len(plays):
+        nxt = [p for p in plays[idx + 1:idx + 1 + count]]
+    return cur, nxt, delay
+
+
+def previous(sched, count=6, now=None):
+    """just played: the songs before the current one, newest first"""
+    now = time.time() if now is None else now
+    delay = sched.get("delay", 0)
+    done = [p for p in sched.get("plays", []) if p["t"] + delay + p.get("dur", 0) <= now]
+    return [track_json(p, delay) for p in reversed(done[-count:])]
+
+
+def saved_list():
+    d = read_json(SAVEDF, [])
+    return d if isinstance(d, list) else []
+
+
+def save_song(args):
+    """save the track playing now (or `save <video-id> <title...>`) to ~/.local/state/snapdock/radio-saved.json"""
+    st = station()
+    if args:
+        t = {"id": args[0], "name": " ".join(args[1:]) or args[0]}
+        a, ti = split_title(t["name"]); t.update(artist=a, title=ti)
+    else:
+        now = read_json(NOWFILE, {})
+        t = now.get("track")
+        if not t and st["kind"] == "1up-schedule":
+            sched, _ = schedule(st)
+            cur = current_and_next(sched, 1)[0] if sched else None
+            t = track_json(cur, sched.get("delay", 0)) if cur else None
+        if not t:
+            return None
+    lst = [x for x in saved_list() if x.get("id") != t.get("id") or not t.get("id")]
+    if len(lst) != len(saved_list()):        # already saved: a second press un-saves it
+        write_json(SAVEDF, lst)
+        return {"saved": False, "track": t}
+    lst.insert(0, {"id": t.get("id", ""), "artist": t.get("artist", ""), "title": t.get("title", ""), "name": t.get("name", ""),
+                   "url": t.get("url", ""), "station": st["id"], "at": int(time.time())})
+    write_json(SAVEDF, lst[:500])
+    return {"saved": True, "track": t}
+
+
+def now_cmd(st):
+    if st["kind"] != "1up-schedule":
+        out({"station": st, "live": True, "track": None, "next": [], "problem": ""})
+        return
+    sched, problem = schedule(st)
+    if sched is None:
+        out({"station": st, "track": None, "next": [], "problem": problem})
+        return
+    now = time.time()
+    cur, nxt, delay = current_and_next(sched, NEXT_N, now)
+    out({"station": st, "track": track_json(cur, delay, now) if cur else None, "next": [track_json(p, delay) for p in nxt], "prev": previous(sched, 6, now),
+         "built": sched.get("built", 0), "delay": delay, "problem": problem})
+
+
+# ------------------------------------------------------------------ talking to mpv
+def mpv_cmd(cmd, timeout=1.0):
+    """send one JSON IPC command to mpv; returns the reply dict or None when mpv isn't there."""
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(timeout)
+        s.connect(SOCK)
+        s.sendall((json.dumps({"command": cmd}) + "\n").encode())
+        buf = b""
+        while b"\n" not in buf:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+        s.close()
+        for line in buf.decode(errors="replace").split("\n"):
+            if line.strip():
+                d = json.loads(line)
+                if "error" in d:
+                    return d
+        return None
+    except Exception:
+        return None
+
+
+def mpv_get(prop):
+    r = mpv_cmd(["get_property", prop])
+    return r.get("data") if r and r.get("error") == "success" else None
+
+
+def mpv_set(prop, value):
+    return mpv_cmd(["set_property", prop, value])
+
+
+# ------------------------------------------------------------------ processes: find, count, kill
+def pid_alive(pid):
+    if not pid or pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _argv(pid):
+    """the real argument vector - substring matching on a joined cmdline hits shells and editors
+    that merely mention sd-radio, and killing those is not acceptable."""
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            return [a.decode("utf-8", "replace") for a in f.read().split(b"\0") if a]
+    except Exception:
+        return []
+
+
+def _has_env(pid, needle):
+    try:
+        with open("/proc/%d/environ" % pid, "rb") as f:
+            return needle in f.read()
+    except Exception:
+        return False
+
+
+def supervisor_pid():
+    """the live supervisor from the pidfile, or 0 (stale pidfiles are ignored)."""
+    try:
+        pid = int(open(PIDFILE).read().strip())
+    except Exception:
+        return 0
+    if not pid_alive(pid):
+        return 0
+    if "--supervise" not in _argv(pid):
+        return 0
+    return pid
+
+
+def stale_supervisors():
+    """sd-radio --supervise processes that are not the one in the pidfile (an older version,
+    or one whose pidfile was lost). Killing these is what stops the old "it starts again later"
+    behaviour for good. Only a real `sd-radio --supervise` argument vector matches: a shell whose
+    command line merely contains those words must never be touched."""
+    keep = supervisor_pid()
+    mine = os.getpid()
+    found = []
+    for name in os.listdir("/proc") if os.path.isdir("/proc") else []:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid == mine or pid == keep:
+            continue
+        argv = _argv(pid)
+        if "--supervise" not in argv[1:]:
+            continue
+        if not any(os.path.basename(a) == "sd-radio" for a in argv[:2]):
+            continue
+        found.append(pid)
+    return found
+
+
+def player_pids():
+    """the player/stream processes that belong to this radio: marked by us, or using our IPC socket.
+    Only processes of our own uid are considered."""
+    mine, uid, found = os.getpid(), os.getuid(), []
+    for name in os.listdir("/proc") if os.path.isdir("/proc") else []:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid == mine:
+            continue
+        try:
+            if os.stat("/proc/%d" % pid).st_uid != uid:
+                continue
+        except Exception:
+            continue
+        argv = _argv(pid)
+        uses_sock = any(a.startswith("--input-ipc-server=") and a.endswith(SOCK) for a in argv)
+        if uses_sock or _has_env(pid, b"SNAP_DOCK_RADIO_CHILD=1"):
+            found.append(pid)
+    return found
+
+
+def _signal(pids, sig):
+    for pid in pids:
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            pass
+        try:
+            if os.getpgid(pid) == pid:      # the player leads its own group: take its helpers (yt-dlp) too
+                os.killpg(pid, sig)
+        except OSError:
+            pass
+
+
+def stop_all():
+    """stop the supervisor AND the player/stream, then leave nothing behind that could restart."""
+    stopped = {"supervisor": [], "player": [], "stale": []}
+    stopped["player"] = player_pids()
+    pid = supervisor_pid()
+    if pid:
+        stopped["supervisor"].append(pid)
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    stale = stale_supervisors()
+    for p in stale:
+        stopped["stale"].append(p)
+        try:
+            os.kill(p, signal.SIGTERM)
+        except OSError:
+            pass
+    mpv_cmd(["quit"], 0.3)                       # ask mpv nicely first
+    end = time.time() + KILL_GRACE
+    while time.time() < end:
+        left_players = player_pids()
+        if not left_players and not pid_alive(pid) and not any(pid_alive(p) for p in stale):
+            break
+        _signal(left_players, signal.SIGTERM)
+        time.sleep(0.1)
+    for p in [pid] + stale:                      # whatever ignored SIGTERM goes now
+        if pid_alive(p):
+            try:
+                os.kill(p, signal.SIGKILL)
+            except OSError:
+                pass
+    for _ in range(20):                          # and no player may outlive its supervisor
+        left = player_pids()
+        if not left:
+            break
+        stopped["player"] = sorted(set(stopped["player"] + left))
+        _signal(left, signal.SIGKILL)
+        time.sleep(0.1)
+    stopped["player"] = sorted(set(stopped["player"] + player_pids()))
+    for p in (PIDFILE, SOCK, NOWFILE):           # no pidfile, no socket: `stop` really means stopped
+        try:
+            os.unlink(p)
+        except Exception:
+            pass
+    clear_active()                               # a stop also drops the "somebody is watching" marker
+    return stopped
+
+
+# ------------------------------------------------------------------ the supervisor
+class Supervisor:
+    """runs mpv track after track (schedule stations) or keeps a stream going; SIGUSR1 = re-sync.
+    It lives exactly as long as somebody has the radio open (card heartbeat / player window)."""
+
+    def __init__(self, st):
+        self.st = st
+        self.proc = None
+        self.pgid = 0
+        self.stop = False
+        self.resync = False
+        self.lock_fd = None
+        self.started = time.time()
+        self.ppid = os.getppid()
+        self.why = ""
+        signal.signal(signal.SIGTERM, self.on_stop)
+        signal.signal(signal.SIGINT, self.on_stop)
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        signal.signal(signal.SIGUSR1, self.on_resync)
+
+    def on_stop(self, *_):
+        self.stop = True
+        self.kill_mpv()
+
+    def on_resync(self, *_):
+        self.resync = True
+        self.kill_mpv()
+
+    def kill_mpv(self):
+        if self.proc and self.proc.poll() is None:
+            try:
+                mpv_cmd(["quit"], 0.3)
+                self.proc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    self.proc.kill()
+                except Exception:
+                    pass
+        if self.pgid:                       # mpv's group: yt-dlp and friends die with it
+            try:
+                os.killpg(self.pgid, signal.SIGTERM)
+            except OSError:
+                pass
+            self.pgid = 0
+
+    def log(self, msg):
+        try:
+            os.makedirs(STATE, exist_ok=True)
+            with open(LOG, "a") as f:
+                f.write(time.strftime("%H:%M:%S ") + msg + "\n")
+        except Exception:
+            pass
+
+    # ---- one supervisor, and a pidfile that always points at it
+    def acquire_lock(self):
+        try:
+            os.makedirs(STATE, exist_ok=True)
+            fd = os.open(LOCKFILE, os.O_RDWR | os.O_CREAT, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.lock_fd = fd
+            return True
+        except Exception:
+            if self.lock_fd is not None:
+                try:
+                    os.close(self.lock_fd)
+                except Exception:
+                    pass
+                self.lock_fd = None
+            return False
+
+    def owns_pidfile(self):
+        try:
+            return int(open(PIDFILE).read().strip()) == os.getpid()
+        except Exception:
+            return False
+
+    def write_pidfile(self):
+        try:
+            os.makedirs(STATE, exist_ok=True)
+            tmp = PIDFILE + ".%d" % os.getpid()
+            with open(tmp, "w") as f:
+                f.write(str(os.getpid()))
+            os.replace(tmp, PIDFILE)
+        except Exception:
+            pass
+
+    # ---- the rule: supervise only while the card or the player window is open
+    def parent_gone(self):
+        """our launcher has exited (we were reparented - to init, or to a subreaper)."""
+        now = os.getppid()
+        return now == 1 or now != self.ppid
+
+    def orphaned(self):
+        """Nothing above us (the launcher exited) AND nobody talking to us: that is the orphan
+        case, and it must not wait for the long idle timeout."""
+        return self.parent_gone() and client_reason() == ""
+
+    def alive_check(self):
+        why = client_reason()
+        if why:
+            self.why = why
+            return True
+        if time.time() - self.started <= STARTUP_GRACE:
+            return True                          # just spawned: `play` is writing its marker
+        self.log("nobody has the radio open (launcher gone: %s) - stopping and exiting" % self.parent_gone())
+        self.stop = True
+        self.kill_mpv()
+        return False
+
+    # ---- mpv
+    def player_argv(self, url, offset=0):
+        us = user_state()
+        stand_in = os.environ.get("SD_RADIO_PLAYER")     # tests: a stand-in player PROGRAM (a path). Never a shell string: it is started with an argument list.
+        if stand_in and os.path.isfile(stand_in) and os.access(stand_in, os.X_OK):
+            return [stand_in, url, str(int(offset)), str(int(us["volume"])), SOCK]
+        cmd = ["mpv", "--no-video", "--really-quiet", "--no-terminal", "--audio-display=no", "--idle=no",
+               "--input-ipc-server=" + SOCK, "--volume=%d" % int(us["volume"]), "--mute=" + ("yes" if us["muted"] else "no"),
+               "--ytdl-format=bestaudio/best", "--cache=yes", "--demuxer-readahead-secs=20"]
+        if offset > 0:
+            cmd.append("--start=%d" % int(offset))
+        cmd.append(url)
+        return cmd
+
+    def start_mpv(self, url, offset=0):
+        try:
+            os.unlink(SOCK)
+        except Exception:
+            pass
+        cmd = self.player_argv(url, offset)
+        self.log(("mpv " if not os.environ.get("SD_RADIO_PLAYER") else "player ") + url + (" @%d" % offset if offset else ""))
+        env = dict(os.environ)
+        env["SNAP_DOCK_RADIO_CHILD"] = "1"        # so `stop` can find the player even without the socket
+        env["SNAP_DOCK_RADIO_SOCK"] = SOCK
+        env.pop("SD_RADIO_PLAYER_INHERITED", None)
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL, env=env, start_new_session=True)
+        self.pgid = self.proc.pid      # it leads its own group (start_new_session), so `stop` can kill it whole
+
+    # ---- the loop
+    def run(self):
+        os.makedirs(STATE, exist_ok=True)
+        if not self.acquire_lock():
+            self.log("another supervisor holds %s - leaving" % LOCKFILE)
+            return
+        self.write_pidfile()
+        self.log("supervisor %d up (pidfile %s, idle %ds)" % (os.getpid(), PIDFILE, idle_secs()))
+        fails = 0
+        last_id = ""
+        try:
+            while not self.stop:
+                if not self.alive_check():
+                    break
+                st = station()           # the chosen station may change while we run
+                self.st = st
+                if st["kind"] == "1up-schedule":
+                    sched, problem = schedule(st)
+                    if sched is None:
+                        write_json(NOWFILE, {"station": st["id"], "problem": problem, "track": None})
+                        self.sleep(10)
+                        continue
+                    now = time.time()
+                    cur, nxt, delay = current_and_next(sched, NEXT_N, now)
+                    if cur is None:
+                        write_json(NOWFILE, {"station": st["id"], "problem": "Waiting for the next track", "track": None, "next": [track_json(p, delay) for p in nxt]})
+                        self.sleep(15)
+                        continue
+                    if cur.get("id") == last_id and fails >= 2:
+                        # this one just failed: skip it, wait for the next
+                        wait = cur["t"] + delay + cur.get("dur", 0) - now
+                        write_json(NOWFILE, {"station": st["id"], "problem": "Skipping a track that would not play", "track": track_json(cur, delay, now)})
+                        self.sleep(min(max(wait, 2), 30))
+                        if self.resync:
+                            fails = 0
+                        continue
+                    offset = max(0, int(now - (cur["t"] + delay)))
+                    t = track_json(cur, delay, now)
+                    t["offset"] = offset
+                    write_json(NOWFILE, {"station": st["id"], "problem": problem, "track": t, "next": [track_json(p, delay) for p in nxt], "started": now})
+                    self.resync = False
+                    self.start_mpv(t["url"], offset)
+                    last_id = cur.get("id")
+                    rc = self.wait_mpv(cur["t"] + delay, cur.get("id", ""))
+                    ran = time.time() - now
+                    if self.stop:
+                        break
+                    if self.resync:
+                        continue
+                    end = cur["t"] + delay + cur.get("dur", 0)
+                    if rc != 0 and ran < 20:
+                        fails += 1
+                        self.log("mpv failed (%s) after %.0fs" % (rc, ran))
+                        self.sleep(3)
+                    elif time.time() < end - 2:
+                        # ended early (short video, network): wait out the schedule or move on if it was the end anyway
+                        fails = 0
+                        self.sleep(min(end - time.time(), 5))
+                    else:
+                        fails = 0
+                else:
+                    write_json(NOWFILE, {"station": st["id"], "problem": "", "track": None, "live": True, "started": time.time()})
+                    self.resync = False
+                    self.start_mpv(st["url"])
+                    rc = self.wait_mpv()
+                    if self.stop:
+                        break
+                    if self.resync:
+                        continue
+                    fails = fails + 1 if rc != 0 else 0
+                    self.sleep(min(30, 2 * (fails + 1)))
+        finally:
+            # never leave a player behind, never leave a pidfile behind, never come back
+            self.kill_mpv()
+            _signal(player_pids(), signal.SIGTERM)
+            for p in (SOCK, NOWFILE):
+                try:
+                    os.unlink(p)
+                except Exception:
+                    pass
+            if self.owns_pidfile():
+                try:
+                    os.unlink(PIDFILE)
+                except Exception:
+                    pass
+            self.log("supervisor %d down" % os.getpid())
+            if self.lock_fd is not None:
+                try:
+                    fcntl.flock(self.lock_fd, fcntl.LOCK_UN)
+                    os.close(self.lock_fd)
+                except Exception:
+                    pass
+                self.lock_fd = None
+
+    def wait_mpv(self, expect_start=None, play_id=""):
+        synced = expect_start is None
+        t0 = time.time()
+        check = t0 + 30
+        while self.proc.poll() is None:
+            time.sleep(0.5)
+            if not self.alive_check():
+                break
+            if self.stop or self.resync:
+                self.kill_mpv()
+            elif expect_start is not None and time.time() > check:
+                # the station rebuilds its schedule now and then (times move): follow it
+                check = time.time() + 30
+                sched, _ = schedule(self.st)
+                if sched:
+                    cur, _n, delay = current_and_next(sched, 1)
+                    if cur is None or cur.get("id") != play_id or abs(cur["t"] + delay - expect_start) > 5:
+                        self.log("schedule changed: re-sync")
+                        self.resync = True
+                        self.kill_mpv()
+            elif not synced and time.time() - t0 < 60:
+                # yt-dlp takes a few seconds to find the audio: once playing, catch up to the schedule
+                pos = mpv_get("time-pos")
+                if pos is not None:
+                    want = time.time() - expect_start
+                    if abs(want - pos) > 3:
+                        mpv_cmd(["seek", round(want, 1), "absolute"])
+                        self.log("synced %.0f -> %.0f" % (pos, want))
+                    synced = True
+        return self.proc.returncode
+
+    def sleep(self, secs):
+        end = time.time() + secs
+        while time.time() < end and not self.stop and not self.resync:
+            if not self.alive_check():
+                return
+            time.sleep(0.5)
+
+
+def spawn_supervisor(wait=3.0):
+    """start the one supervisor and wait until its pidfile is there, so `stop` can always find it
+    (the old version returned before the fork wrote its pid: a quick stop missed it and the
+    supervisor carried on playing by itself)."""
+    pid = supervisor_pid()
+    if pid:
+        return pid
+    try:
+        child = os.fork()
+    except OSError:
+        return 0
+    if child:
+        end = time.time() + wait
+        while time.time() < end:
+            pid = supervisor_pid()
+            if pid:
+                return pid
+            time.sleep(0.05)
+        return 0
+    try:
+        os.setsid()                       # own session: closing the dock/card cannot signal it
+        os.chdir("/")
+        devnull = os.open(os.devnull, os.O_RDWR)
+        for fd in (0, 1, 2):
+            os.dup2(devnull, fd)
+        os.execv(sys.executable, [sys.executable, os.path.abspath(__file__), "--supervise"])
+    finally:
+        os._exit(1)
+
+
+# ------------------------------------------------------------------ status
+def status():
+    st = station()
+    us = user_state()
+    pid = supervisor_pid()
+    alive = pid > 0
+    now = read_json(NOWFILE, {}) if alive else {}
+    paused = mpv_get("pause")
+    have_mpv = paused is not None
+    vol = mpv_get("volume") if have_mpv else None
+    muted = mpv_get("mute") if have_mpv else None
+    pos = mpv_get("time-pos") if have_mpv else None
+    track = now.get("track")
+    if track is None and have_mpv and now.get("live"):
+        mt = mpv_get("media-title")
+        if mt and not str(mt).startswith("http"):
+            a, t = split_title(str(mt))
+            track = {"name": mt, "title": t, "artist": a, "dur": 0, "id": ""}
+    elapsed, dur = 0, 0
+    if track:
+        dur = track.get("dur", 0)
+        elapsed = int(pos) if pos is not None else int(time.time() - track.get("start", time.time()))
+        elapsed = max(0, min(elapsed, dur or elapsed))
+    nxt = now.get("next")
+    problem = now.get("problem", "")
+    if nxt is None and st["kind"] == "1up-schedule":
+        sched, sproblem = schedule(st)
+        if sched:
+            cur, n2, delay = current_and_next(sched, NEXT_N)
+            nxt = [track_json(p, delay) for p in n2]
+            if track is None and cur:
+                track = track_json(cur, delay, time.time())
+                dur, elapsed = track["dur"], track["elapsed"]
+            # 3.1.3: the station's schedule can run out (its site stopped publishing a new one): say so,
+            # instead of a blank "now playing"
+            plays = sched.get("plays") or []
+            if track is None and not n2 and plays and time.time() > plays[-1].get("t", 0) + plays[-1].get("dur", 0) + delay:
+                problem = sproblem or "The station's schedule has run out - waiting for a new one"
+        elif not problem:
+            problem = sproblem
+    prev = []
+    if st["kind"] == "1up-schedule":
+        sched2, _p = schedule(st)
+        if sched2:
+            prev = previous(sched2, 6)
+    saved = saved_list()
+    channels = active_channels()
+    d = {"running": alive, "playing": alive and have_mpv and paused is False, "paused": bool(paused) if have_mpv else False,
+         "buffering": alive and not have_mpv and track is not None,
+         "volume": int(vol) if vol is not None else int(us["volume"]), "muted": bool(muted) if muted is not None else bool(us["muted"]),
+         "station": st, "stations": stations(), "genres": genres(), "prev": prev, "size": us["size"], "saved": saved[:50],
+         "is_saved": bool(track and track.get("id") and any(x.get("id") == track.get("id") for x in saved)), "track": track, "elapsed": elapsed, "dur": dur, "next": nxt or [],
+         "live": bool(now.get("live")) or st["kind"] != "1up-schedule", "problem": problem, "missing": missing_tools(),
+         "pid": alive and pid, "card_open": bool(channels.get("card")), "idle": idle_secs()}
+    out(d)
+
+
+# ------------------------------------------------------------------ commands
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    cmd, args = argv[0], argv[1:]
+    sid = None
+    if args and "--station" in args:
+        i = args.index("--station")
+        sid = args[i + 1] if i + 1 < len(args) else None
+        del args[i:i + 2]
+    if sid:
+        us = user_state()
+        us["station"] = sid
+        write_json(STATEFILE, us)
+
+    if cmd == "--supervise":
+        Supervisor(station()).run()
+        return 0
+    if cmd == "idle":
+        out({"idle": idle_secs(), "default": IDLE_DEFAULT})
+        return 0
+    if cmd in ("auto", "autostart"):
+        # the ONLY way something may start playback without a person pressing play
+        if not radio_auto():
+            out({"ok": False, "auto": False, "reason": "radio.auto is off"})
+            return 0
+        rc = main(["play"])
+        return rc
+    if cmd == "active":
+        verb = (args[0] if args else "").lower()
+        if verb in ("on", "beat", "heartbeat", "touch"):
+            touch_active("card")
+            out({"ok": True, "active": "on", "card": True})
+            return 0
+        if verb in ("off", "close", "closed"):
+            clear_active()                       # card gone: the supervisor exits (unless the player window is up)
+            out({"ok": True, "active": "off", "card": False})
+            return 0
+        if verb in ("", "status"):
+            out({"ok": True, "card": bool(active_channels().get("card")), "play": bool(active_channels().get(PLAY_LEASE)),
+                 "player": player_window_open(), "reason": client_reason(), "idle": idle_secs()})
+            return 0
+        print("active on|off|beat", file=sys.stderr)
+        return 2
+    if cmd == "now":
+        now_cmd(station(sid))
+        return 0
+    if cmd == "stations":
+        out(stations())
+        return 0
+    if cmd == "size":
+        us = user_state()
+        if args and args[0] in ("s", "m", "l"):
+            us["size"] = args[0]
+            write_json(STATEFILE, us)
+        out({"size": us["size"]})
+        return 0
+    if cmd == "genres":
+        out(genres())
+        return 0
+    if cmd == "saved":
+        out(saved_list())
+        return 0
+    if cmd == "save":
+        r = save_song(args)
+        out(r or {"ok": False, "reason": "nothing is playing"})
+        return 0 if r else 1
+    if cmd == "station":
+        if not args:
+            out(station())
+            return 0
+        if any(x["id"] == args[0] and x.get("soon") for x in stations()):
+            out({"ok": False, "reason": "coming soon"})
+            return 1
+        us = user_state()
+        us["station"] = args[0]
+        write_json(STATEFILE, us)
+        pid = supervisor_pid()
+        if pid:
+            touch_active(PLAY_LEASE)
+            os.kill(pid, signal.SIGUSR1)     # restart on the new station
+        out(station())
+        return 0
+    if cmd == "play":
+        if "--auto" in args and not radio_auto():
+            out({"ok": False, "auto": False, "reason": "radio.auto is off"})
+            return 0
+        miss = missing_tools()
+        if miss:
+            out({"ok": False, "missing": miss})
+            return 1
+        touch_active(PLAY_LEASE)             # a person asked: this keeps the supervisor alive for a window
+        pid = supervisor_pid()
+        if pid:
+            if "--live" in args:
+                os.kill(pid, signal.SIGUSR1)
+            else:
+                mpv_set("pause", False)
+            out({"ok": True, "pid": pid})
+            return 0
+        pid = spawn_supervisor()
+        out({"ok": bool(pid), "pid": pid})
+        return 0 if pid else 1
+    if cmd == "pause":
+        mpv_set("pause", True)
+        return 0
+    if cmd == "toggle":
+        pid = supervisor_pid()
+        if not pid:
+            return main(["play"])
+        touch_active(PLAY_LEASE)
+        p = mpv_get("pause")
+        mpv_set("pause", not bool(p))
+        return 0
+    if cmd == "stop":
+        stopped = stop_all()
+        out({"ok": True, "stopped": stopped})
+        return 0
+    if cmd == "volume":
+        try:
+            v = max(0, min(100, int(float(args[0]))))
+        except Exception:
+            print("volume <0-100>", file=sys.stderr)
+            return 2
+        us = user_state()
+        us["volume"] = v
+        write_json(STATEFILE, us)
+        if supervisor_pid():
+            touch_active(PLAY_LEASE)
+        mpv_set("volume", v)
+        return 0
+    if cmd == "mute":
+        us = user_state()
+        m = mpv_get("mute")
+        new = not (bool(m) if m is not None else us["muted"])
+        if args and args[0] in ("on", "off", "true", "false"):
+            new = args[0] in ("on", "true")
+        us["muted"] = new
+        write_json(STATEFILE, us)
+        if supervisor_pid():
+            touch_active(PLAY_LEASE)
+        mpv_set("mute", new)
+        return 0
+    if cmd == "status":
+        status()
+        return 0
+    if cmd == "open":
+        st = station()
+        url = st.get("site") or st["url"]
+        subprocess.Popen(["xdg-open", url], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return 0
+    print(__doc__.strip(), file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

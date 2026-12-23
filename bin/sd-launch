@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""sd-launch - start an app, or open a file, OUTSIDE the dock's own cgroup.
+
+The dock is a systemd user service with a hard MemoryMax. Everything it spawns
+inherits that cgroup, so an app opened from the dock competes for the dock's
+memory budget and both die together when the cap is reached (a browser with a
+few tabs is enough). A transient systemd unit gives the child its own budget.
+
+The Exec line is read from the .desktop entry and the program is started
+DIRECTLY as the unit's main process - never through `gio launch` / `gtk-launch`:
+those fork and exit at once, systemd then ends an empty unit and the app is
+killed with it (Chromium never appeared at all that way).
+
+No root, no shell, no interpolation: everything is an argv list.
+"""
+# --- SECURITY: test hooks are inert in an installed copy. The environment variables below exist only so the test-suite can switch this tool to a dry
+# run. In the INSTALLED package (/usr/share/snapdock) they are removed before anything reads them, so nothing that can set the dock's environment
+# (a poisoned environment.d file, a user unit) can change what runs. No environment variable ever chooses WHICH program is started.
+import os
+if os.path.realpath(__file__).startswith("/usr/share/snapdock/"):
+    for _k in [k for k in os.environ if k.startswith(("SD_", "SNAPDOCK_")) or k in ("WHISPER_CLI", "GGML_BACKEND_PATH", "LANMOUSE_BIN")]:
+        del os.environ[_k]
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+
+FIELD_CODE = re.compile(r"%[fFuUdDnNickvm]")
+
+
+def die(msg):
+    print("sd-launch: " + msg, file=sys.stderr)
+    sys.exit(2)
+
+
+def app_dirs():
+    dirs = [os.path.join(os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share")), "applications")]
+    for d in os.environ.get("XDG_DATA_DIRS", "/usr/local/share:/usr/share").split(":"):
+        if d:
+            dirs.append(os.path.join(d, "applications"))
+    return dirs
+
+
+def find_entry(app_id):
+    if not re.fullmatch(r"[A-Za-z0-9._+-]+", app_id):
+        die("bad desktop id: " + app_id)
+    # An app id MAY already end in ".desktop" (org.telegram.desktop, whose file is
+    # org.telegram.desktop.desktop): that id is the file name with the suffix taken
+    # off, so the id itself is a valid file name and must be tried first. Reading it
+    # as "already a file name" and never appending is what made every id ending in
+    # .desktop launch nothing at all (Telegram from the dock did nothing, no error).
+    names = [app_id, app_id + ".desktop"] if app_id.endswith(".desktop") else [app_id + ".desktop"]
+    for name in names:
+        for d in app_dirs():
+            p = os.path.join(d, name)
+            if os.path.isfile(p):
+                return p
+    die("no desktop entry for " + app_id)
+
+
+def parse_entry(path):
+    """Minimal [Desktop Entry] reader: Exec, Terminal, TryExec."""
+    want = {}
+    in_group = False
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            line = line.rstrip("\n")
+            if line.startswith("["):
+                in_group = line.strip() == "[Desktop Entry]"
+                continue
+            if not in_group or "=" not in line or line.lstrip().startswith("#"):
+                continue
+            k, v = line.split("=", 1)
+            if k in ("Exec", "Terminal", "TryExec") and k not in want:
+                want[k] = v.strip()
+    return want
+
+
+def argv_for_entry(path):
+    e = parse_entry(path)
+    exec_line = e.get("Exec", "")
+    if not exec_line:
+        die("entry has no Exec: " + path)
+    try:
+        parts = shlex.split(exec_line)
+    except ValueError:
+        die("unparsable Exec in " + path)
+    argv = []
+    for p in parts:
+        if re.fullmatch(r"%[fFuUdDnNickvm]", p):
+            continue                      # a field code with no value here
+        argv.append(FIELD_CODE.sub("", p))
+    argv = [a for a in argv if a]
+    if not argv:
+        die("empty Exec in " + path)
+    if e.get("Terminal", "").lower() == "true":
+        term = next((t for t in (shutil.which(n) for n in ("foot", "alacritty", "ghostty", "kitty")) if t), None)   # never taken from the environment
+        if not term:
+            die("entry needs a terminal and none was found")
+        argv = [term, "-e"] + argv
+    return argv
+
+
+def main(args):
+    if not args:
+        die("usage: sd-launch <desktop-id> | --path FILE | --url URL")
+    mode = args[0]
+    rest = args[1:]
+    if mode == "--url":
+        if len(rest) != 1:
+            die("--url needs exactly one URL")
+        if not re.match(r"https?://", rest[0]):
+            die("not an http(s) URL")
+        sd_open = os.path.join(os.path.dirname(os.path.realpath(__file__)), "sd-open")
+        os.execv(sd_open, [sd_open, rest[0]])
+    if mode == "--path":
+        if len(rest) != 1:
+            die("--path needs exactly one path")
+        p = rest[0]
+        # only an absolute path that exists (it can never look like an option) or the trash; any other URI scheme would hand the text to whatever
+        # program is registered for that scheme. Web addresses go through --url.
+        if p != "trash:///" and not (p.startswith("/") and "\0" not in p and os.path.exists(p)):
+            die("not an existing absolute path: " + p[:80])
+        if not shutil.which("gio"):
+            die("gio not found")
+        argv = ["gio", "open", p]
+    else:
+        argv = argv_for_entry(find_entry(mode))
+
+    if os.environ.get("SD_LAUNCH_DRY") == "1":
+        print("launch: " + " ".join(argv))
+        if shutil.which("systemd-run"):
+            print("via: systemd-run --user --slice=app-graphical.slice -- " + " ".join(argv))
+        return 0
+
+    runner = shutil.which("systemd-run")
+    if runner:
+        desc = "SnapDock launch: " + os.path.basename(argv[0])
+        rc = subprocess.run([runner, "--user", "--quiet", "--collect", "--no-block",
+                             "--slice=app-graphical.slice", "--description=" + desc,
+                             # KillMode=process: Chromium (and anything else that forks a
+                             # browser/zombie-free launcher and exits) must not be killed
+                             # when its own launcher process returns - the unit ends, the
+                             # app keeps running outside the dock's cgroup.
+                             "-p", "KillMode=process", "--"] + argv,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, timeout=10).returncode
+        if rc == 0:
+            return 0
+    # no systemd-run: at least detach from the dock's process tree
+    subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

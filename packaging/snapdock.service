@@ -1,0 +1,21 @@
+[Unit]
+Description=SnapDock dock
+After=graphical-session.target
+PartOf=graphical-session.target
+# if the dock keeps failing, systemd gives up after 3 tries in 2 minutes instead of looping forever
+StartLimitIntervalSec=120
+StartLimitBurst=3
+
+[Service]
+ExecStart=/usr/bin/snapdock run
+# restart only after a real crash. A second copy refusing to start ("already running") exits 0 and is NOT restarted.
+Restart=on-failure
+# hard ceilings: whatever the dock (or anything it starts) does, it cannot take the desktop down.
+# TasksMax stops a runaway fork loop at 400 processes; MemoryMax stops a leak at 1.5 GB (the dock normally uses ~250 MB).
+TasksMax=400
+MemoryMax=1536M
+MemorySwapMax=0
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

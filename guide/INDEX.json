@@ -1,0 +1,381 @@
+[
+  {
+    "file": "00-start-here.md",
+    "title": "Start here",
+    "keywords": [
+      "dock",
+      "pin",
+      "unpin",
+      "hover",
+      "right-click",
+      "menu",
+      "icons",
+      "start",
+      "basics",
+      "running",
+      "blue dot"
+    ],
+    "summary": "What SnapDock is, what is on the dock, and how to pin apps and use the right-click menus."
+  },
+  {
+    "file": "dock-wave.md",
+    "title": "Dock wave",
+    "keywords": [
+      "wave",
+      "lift",
+      "bounce",
+      "smooth",
+      "animation",
+      "hover",
+      "mac",
+      "dock",
+      "strength",
+      "subtle",
+      "strong",
+      "off"
+    ],
+    "summary": "Icons lift and settle in a smooth wave that follows the pointer along the dock."
+  },
+  {
+    "file": "drag-to-edge.md",
+    "title": "Drag a window to the edge",
+    "keywords": [
+      "drag",
+      "edge",
+      "corner",
+      "layout panel",
+      "picker",
+      "snap assist",
+      "full screen",
+      "maximize",
+      "half",
+      "quarter",
+      "thirds",
+      "release",
+      "portrait",
+      "other windows"
+    ],
+    "summary": "Drag a window to the top of a screen to pick a layout, to a side for halves, or to the very top to fill the screen; then choose which window goes in each empty spot."
+  },
+  {
+    "file": "lan-mouse.md",
+    "title": "Share your mouse and keyboard",
+    "keywords": [
+      "lan mouse",
+      "share",
+      "mouse",
+      "keyboard",
+      "two computers",
+      "fingerprint",
+      "pairing",
+      "edge",
+      "left",
+      "right",
+      "firewall",
+      "ufw",
+      "autostart"
+    ],
+    "summary": "Use one mouse and keyboard across two computers on your network, paired safely with a fingerprint."
+  },
+  {
+    "file": "lite-mode.md",
+    "title": "Light mode for older computers",
+    "keywords": [
+      "lite",
+      "light mode",
+      "old computer",
+      "slow",
+      "weak graphics",
+      "low memory",
+      "animations",
+      "force on",
+      "force off",
+      "battery"
+    ],
+    "summary": "A plainer, lighter look that SnapDock turns on by itself for weak computers; you can force it on or off."
+  },
+  {
+    "file": "multi-monitor.md",
+    "title": "More than one screen",
+    "keywords": [
+      "multi-monitor",
+      "monitor",
+      "screen",
+      "portrait",
+      "landscape",
+      "dock on",
+      "dock off",
+      "second screen",
+      "rotate",
+      "display"
+    ],
+    "summary": "Use SnapDock on several screens, including tall (portrait) ones, and switch the dock on or off per screen."
+  },
+  {
+    "file": "other-icons.md",
+    "title": "Show desktop, lock, trash, power and Rabbit Ears",
+    "keywords": [
+      "show desktop",
+      "lock",
+      "trash",
+      "empty trash",
+      "power",
+      "sleep",
+      "restart",
+      "shut down",
+      "log out",
+      "rabbit ears",
+      "tv"
+    ],
+    "summary": "The small utility icons on the dock and what each one does."
+  },
+  {
+    "file": "radio.md",
+    "title": "1UP Radio",
+    "keywords": [
+      "radio",
+      "music",
+      "stations",
+      "genres",
+      "now playing",
+      "up next",
+      "just played",
+      "volume",
+      "mute",
+      "save",
+      "sizes",
+      "1UP"
+    ],
+    "summary": "Play 1UP Radio stations in a card with three sizes; it never starts by itself."
+  },
+  {
+    "file": "screenshots.md",
+    "title": "Screenshots and screen recording",
+    "keywords": [
+      "screenshot",
+      "capture",
+      "area",
+      "window",
+      "full screen",
+      "timer",
+      "3 seconds",
+      "record",
+      "video",
+      "camera",
+      "pictures",
+      "clipboard"
+    ],
+    "summary": "Take a picture of an area, a window or the whole screen, use a 3-second timer, or record a video."
+  },
+  {
+    "file": "search-and-all-apps.md",
+    "title": "Search and All apps",
+    "keywords": [
+      "search",
+      "find",
+      "apps",
+      "grid",
+      "launchpad",
+      "all apps",
+      "magnifier",
+      "files",
+      "pictures",
+      "documents",
+      "esc",
+      "pin"
+    ],
+    "summary": "Find an app or file with the magnifier, or browse every installed program with the grid button."
+  },
+  {
+    "file": "security.md",
+    "title": "Security and privacy",
+    "keywords": [
+      "security",
+      "privacy",
+      "network",
+      "internet",
+      "root",
+      "sudo",
+      "hooks",
+      "telemetry",
+      "weather",
+      "radio",
+      "fuel",
+      "voice",
+      "data leaves"
+    ],
+    "summary": "What SnapDock never does, and exactly when something leaves your computer."
+  },
+  {
+    "file": "settings.md",
+    "title": "Settings",
+    "keywords": [
+      "settings",
+      "gear",
+      "icon size",
+      "animations",
+      "clock face",
+      "24-hour",
+      "search settings",
+      "monitors",
+      "log folder",
+      "week start"
+    ],
+    "summary": "Where to change the dock's look and behaviour, and what each section holds."
+  },
+  {
+    "file": "shortcuts-web-apps.md",
+    "title": "Web shortcuts",
+    "keywords": [
+      "web",
+      "shortcut",
+      "website",
+      "youtube",
+      "chatgpt",
+      "gemini",
+      "browser",
+      "add",
+      "remove",
+      "icon",
+      "url"
+    ],
+    "summary": "Dock icons that open a website in your normal browser, and how to add or remove one."
+  },
+  {
+    "file": "snapping.md",
+    "title": "Snapping windows",
+    "keywords": [
+      "snap",
+      "halves",
+      "thirds",
+      "quarters",
+      "maximize",
+      "layout",
+      "monitor",
+      "drag",
+      "picker",
+      "assist",
+      "zones",
+      "top bar"
+    ],
+    "summary": "Put windows into halves, thirds, quarters or your own layout, then fill the empty spots."
+  },
+  {
+    "file": "troubleshooting.md",
+    "title": "Troubleshooting",
+    "keywords": [
+      "problem",
+      "fix",
+      "dock missing",
+      "frozen",
+      "blank card",
+      "radio silent",
+      "screenshot hangs",
+      "log",
+      "status",
+      "stop",
+      "start",
+      "restart"
+    ],
+    "summary": "What to try when the dock is missing, frozen, or a card or feature does not work."
+  },
+  {
+    "file": "update-badge.md",
+    "title": "Update bubble on the Omarchy Store icon",
+    "keywords": [
+      "updates",
+      "update",
+      "bubble",
+      "badge",
+      "notification",
+      "red number",
+      "count",
+      "store",
+      "apps",
+      "omarchy",
+      "system",
+      "check now",
+      "right-click",
+      "pacman",
+      "battery",
+      "metered",
+      "offline"
+    ],
+    "summary": "A red number on the Omarchy Store icon shows how many updates are waiting; right-click it to see Store, app and Omarchy updates and check each. It never installs anything."
+  },
+  {
+    "file": "voice-and-helper.md",
+    "title": "Voice search and the Help helper",
+    "keywords": [
+      "voice",
+      "microphone",
+      "speak",
+      "whisper",
+      "speech",
+      "offline",
+      "cloud",
+      "help",
+      "helper",
+      "model download",
+      "privacy"
+    ],
+    "summary": "Optional hold-to-talk voice search, on your computer or (only if you agree) in the cloud, and an optional Help helper that answers only from this guide."
+  },
+  {
+    "file": "wallpapers-screensavers.md",
+    "title": "Wallpapers and screensavers",
+    "keywords": [
+      "wallpaper",
+      "background",
+      "slideshow",
+      "screensaver",
+      "idle",
+      "preview",
+      "theme",
+      "picture",
+      "add image"
+    ],
+    "summary": "Change your desktop background, run a slideshow, and choose which screensavers you like."
+  },
+  {
+    "file": "widgets-and-cards.md",
+    "title": "Clock, weather, calendar and other cards",
+    "keywords": [
+      "clock",
+      "faces",
+      "world clock",
+      "alarm",
+      "timer",
+      "countdown",
+      "weather",
+      "calendar",
+      "calculator",
+      "notes",
+      "sticky",
+      "fuel gauge",
+      "card"
+    ],
+    "summary": "The clock, weather, calendar, calculator, notes and AI fuel gauge, and how to use each."
+  },
+  {
+    "file": "window-controls.md",
+    "title": "Window controls (minimize, maximize, layouts)",
+    "keywords": [
+      "window",
+      "minimize",
+      "maximize",
+      "restore",
+      "layout",
+      "flyout",
+      "pill",
+      "control",
+      "grip",
+      "halves",
+      "thirds",
+      "quarters",
+      "portrait",
+      "switch off"
+    ],
+    "summary": "A small control on the top edge of the active window that minimizes, maximizes and opens a layout menu for that screen."
+  }
+]

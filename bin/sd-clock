@@ -1,0 +1,24 @@
+#!/usr/bin/env python3
+"""sd-clock: world-clock times for the dock's clock card (stdlib zoneinfo).
+  sd-clock zones ZONE...   -> JSON [{zone,city,time,date,offset}] (24h HH:MM; the card formats 12/24h)
+Invalid zone names are reported on stderr and skipped."""
+# --- SECURITY: test hooks are inert in an installed copy. The environment variables below exist only so the test-suite can point this tool at a fake
+# server, a fake tool or a temp folder. In the INSTALLED package (/usr/share/snapdock) they are removed before anything reads them, so nothing that can
+# set the dock's environment (a poisoned environment.d file, a user unit) can redirect a request, swap a tool for another program or change what runs.
+import os as _os
+if _os.path.realpath(__file__).startswith("/usr/share/snapdock/"):
+    for _k in [k for k in _os.environ if k.startswith(("SD_", "SNAPDOCK_ALARMS_", "SNAPDOCK_STORE", "SNAPDOCK_STATE", "SNAPDOCK_CATALOG")) or k in ("WHISPER_CLI", "GGML_BACKEND_PATH", "LANMOUSE_BIN", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "PYTHONHTTPSVERIFY")]:
+        del _os.environ[_k]
+
+import json, sys
+from datetime import datetime
+from zoneinfo import ZoneInfo
+out = []
+for z in sys.argv[2:] if sys.argv[1:2] == ["zones"] else []:
+    try:
+        n = datetime.now(ZoneInfo(z)); off = n.utcoffset().total_seconds() / 3600
+        out.append({"zone": z, "city": z.split("/")[-1].replace("_", " "), "h": n.hour, "m": n.minute,
+                    "time": n.strftime("%H:%M"), "date": n.strftime("%a %d %b"), "offset": off})
+    except Exception as e:
+        print(f"sd-clock: bad zone {z!r}: {e}", file=sys.stderr)
+print(json.dumps(out))

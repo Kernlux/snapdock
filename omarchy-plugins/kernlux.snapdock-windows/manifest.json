@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "id": "kernlux.snapdock-windows",
+  "name": "SnapDock Windows",
+  "version": "0.1.0",
+  "author": "Kernlux Development Labs",
+  "license": "MIT",
+  "description": "Minimize, maximize and snap the active window from the Omarchy bar, using SnapDock's own window engine.",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": { "displayName": "SnapDock Windows", "description": "Minimize, maximize, snap layouts and restore for the active window", "category": "Tools", "allowMultiple": false, "defaultSection": "right" }
+}

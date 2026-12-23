@@ -1,0 +1,931 @@
+#!/usr/bin/env python3
+"""sd-alarms — SnapDock's alarms (Python standard library, no network).
+
+Several alarms, each with a time, a label, an on/off switch, repeat days (Mon..Sun)
+and its own snooze length. They live in ~/.local/state/snapdock/alarms.json and one
+of them can ring while the clock card is shut, because `run` is a tiny daemon.
+
+  sd-alarms list                       every alarm, the next one due, what is ringing (JSON)
+  sd-alarms add HH:MM [label]          a new alarm; --days mon,wed / weekdays / all, --snooze 9
+  sd-alarms rm <id>                    take an alarm off
+  sd-alarms on <id> | off <id>         the switch
+  sd-alarms snooze <id> [minutes]      quiet it for a while (default: its own snooze length)
+  sd-alarms dismiss <id>               stop it; a one-time alarm turns itself off
+  sd-alarms edit <id> [--time HH:MM] [--label ...] [--days ...] [--snooze N]
+  sd-alarms next                       the next alarm due (JSON: id, at, in, human)
+  sd-alarms tick                       fire whatever is due now and report (the QML timer and
+                                       the daemon both call this; only one of them ever fires)
+  sd-alarms ringing                    what is ringing right now, no side effects
+  sd-alarms chime [title] [body]       the completion sound + notification (timer/countdown)
+  sd-alarms run                        the daemon: rings even when no card is open
+  sd-alarms stop                       stop the daemon
+  sd-alarms status                     daemon / next / ringing
+  sd-alarms self-test                  checks of the repeat-day maths, next and snooze
+
+State (~/.local/state/snapdock/alarms.json):
+  { "version": 1,
+    "alarms": [ { "id", "time": "07:30", "label", "enabled", "days": [0..6] (Mon=0),
+                  "snooze": 9, "lastFire", "ringingSince", "snoozeUntil" } ] }
+
+Two copies cannot write at once (flock on alarms.lock) and two daemons cannot run
+(flock on alarms-daemon.lock). XDG_STATE_HOME / SNAPDOCK_STATE move the state,
+--now pins the clock (tests), SNAPDOCK_ALARMS_QUIET=1 silences sound and notifications.
+"""
+# --- SECURITY: test hooks are inert in an installed copy. The environment variables below exist only so the test-suite can point this tool at a fake
+# server, a fake tool or a temp folder. In the INSTALLED package (/usr/share/snapdock) they are removed before anything reads them, so nothing that can
+# set the dock's environment (a poisoned environment.d file, a user unit) can redirect a request, swap a tool for another program or change what runs.
+import os as _os
+if _os.path.realpath(__file__).startswith("/usr/share/snapdock/"):
+    for _k in [k for k in _os.environ if k.startswith(("SD_", "SNAPDOCK_ALARMS_", "SNAPDOCK_STORE", "SNAPDOCK_STATE", "SNAPDOCK_CATALOG")) or k in ("WHISPER_CLI", "GGML_BACKEND_PATH", "LANMOUSE_BIN", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "PYTHONHTTPSVERIFY")]:
+        del _os.environ[_k]
+
+import argparse
+import fcntl
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from datetime import datetime, timedelta
+
+DAY_NAMES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+DAY_LABELS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+RING_MAX = 15 * 60          # a ringing alarm gives up after this long, as a phone does
+FILE_NAME = "alarms.json"
+DEVNULL = subprocess.DEVNULL
+
+
+# ------------------------------------------------------------------ little helpers
+def state_dir():
+    d = os.environ.get("SNAPDOCK_STATE")
+    if not d:
+        base = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+        d = os.path.join(base, "snapdock")
+    return d
+
+
+def paths():
+    d = state_dir()
+    return {
+        "dir": d,
+        "file": os.path.join(d, FILE_NAME),
+        "lock": os.path.join(d, "alarms.lock"),
+        "daemon": os.path.join(d, "alarms-daemon.lock"),
+        "pid": os.path.join(d, "alarms.pid"),
+    }
+
+
+def clock_now(args):
+    """The wall clock, or --now for the tests."""
+    for src in (getattr(args, "now", None), os.environ.get("SNAPDOCK_ALARMS_NOW")):
+        if src:
+            try:
+                return datetime.fromisoformat(str(src).replace("Z", ""))
+            except ValueError:
+                sys.stderr.write("sd-alarms: bad --now %r (want 2026-03-10T07:30)\n" % src)
+                raise SystemExit(2)
+    return datetime.now().replace(microsecond=0)
+
+
+def iso(dt):
+    return dt.isoformat(timespec="seconds") if dt else None
+
+
+def parse_dt(s):
+    if not s:
+        return None
+    try:
+        return datetime.fromisoformat(str(s))
+    except ValueError:
+        return None
+
+
+def parse_time(s):
+    """"7:05", "07:05", "0705" -> (7, 5); anything else is an error."""
+    t = str(s or "").strip()
+    if ":" in t:
+        hh, _, mm = t.partition(":")
+    elif t.isdigit() and len(t) in (3, 4):
+        hh, mm = t[:-2], t[-2:]
+    else:
+        hh, mm = t, ""
+    try:
+        h, m = int(hh), int(mm or 0)
+    except ValueError:
+        raise SystemExit("sd-alarms: bad time %r (want HH:MM)" % s)
+    if not (0 <= h <= 23 and 0 <= m <= 59):
+        raise SystemExit("sd-alarms: bad time %r (want HH:MM, 00:00-23:59)" % s)
+    return h, m
+
+
+def fmt_time(hm):
+    return "%02d:%02d" % hm
+
+
+def parse_days(spec):
+    """"mon,wed" | "0,2" | "weekdays" | "weekend" | "all" | "none" -> sorted ints."""
+    if spec is None:
+        return []
+    text = str(spec).strip().lower()
+    if text in ("", "none", "once", "off", "0"):
+        return []
+    if text in ("all", "every", "everyday", "every-day", "daily", "7"):
+        return [0, 1, 2, 3, 4, 5, 6]
+    if text in ("weekdays", "weekday", "workdays"):
+        return [0, 1, 2, 3, 4]
+    if text in ("weekend", "weekends"):
+        return [5, 6]
+    out = set()
+    for part in text.replace(" ", ",").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if part.isdigit():
+            n = int(part)
+            if not 0 <= n <= 6:
+                raise SystemExit("sd-alarms: bad day %r (0=Mon .. 6=Sun)" % part)
+            out.add(n)
+            continue
+        key = part[:3]
+        if key not in DAY_NAMES:
+            raise SystemExit("sd-alarms: bad day %r (mon,tue,wed,thu,fri,sat,sun)" % part)
+        out.add(DAY_NAMES.index(key))
+    return sorted(out)
+
+
+def days_text(days):
+    if not days:
+        return "once"
+    if len(days) == 7:
+        return "every day"
+    if days == [0, 1, 2, 3, 4]:
+        return "weekdays"
+    if days == [5, 6]:
+        return "weekends"
+    return " ".join(DAY_LABELS[d] for d in days)
+
+
+def human_delta(secs):
+    secs = max(0, int(secs))
+    if secs < 60:
+        return "in under a minute"
+    mins = secs // 60
+    if mins < 60:
+        return "in %d min" % mins
+    hours, mins = divmod(mins, 60)
+    if hours < 24:
+        return "in %d h %d min" % (hours, mins) if mins else "in %d h" % hours
+    days, hours = divmod(hours, 24)
+    return "in %d day%s" % (days, "" if days == 1 else "s") + (" %d h" % hours if hours else "")
+
+
+# ------------------------------------------------------------------ the file
+class Lock:
+    """flock around one read-modify-write, so two alarms commands can't clobber each other."""
+
+    def __init__(self, path):
+        self.path = path
+        self.fh = None
+
+    def __enter__(self):
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        self.fh = open(self.path, "w")
+        fcntl.flock(self.fh, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            fcntl.flock(self.fh, fcntl.LOCK_UN)
+        finally:
+            self.fh.close()
+            self.fh = None
+        return False
+
+
+def blank():
+    return {"version": 1, "alarms": []}
+
+
+def load(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return blank()
+    except (OSError, ValueError) as e:
+        sys.stderr.write("sd-alarms: %s unreadable (%s), starting empty\n" % (path, e))
+        return blank()
+    if not isinstance(data, dict):
+        return blank()
+    data.setdefault("version", 1)
+    if not isinstance(data.get("alarms"), list):
+        data["alarms"] = []
+    data["alarms"] = [norm(a) for a in data["alarms"] if isinstance(a, dict)]
+    return data
+
+
+def save(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1, sort_keys=True)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+def norm(a):
+    out = {
+        "id": str(a.get("id") or uuid.uuid4().hex[:6]),
+        "time": fmt_time(parse_time(a.get("time", "07:00"))),
+        "label": str(a.get("label") or ""),
+        "enabled": bool(a.get("enabled", True)),
+        "days": sorted({int(d) for d in (a.get("days") or []) if isinstance(d, (int, float)) and 0 <= int(d) <= 6}),
+        "snooze": max(1, min(60, int(a.get("snooze") or 9))),
+        "created": a.get("created") or iso(datetime.now()),
+    }
+    for k in ("lastFire", "ringingSince", "snoozeUntil"):
+        if a.get(k):
+            out[k] = a[k]
+    return out
+
+
+def find(data, ref):
+    """An id, or enough of one to be unambiguous."""
+    ref = str(ref or "").strip().lower()
+    if not ref:
+        raise SystemExit("sd-alarms: which alarm?")
+    hit = [a for a in data["alarms"] if a["id"] == ref]
+    if not hit:
+        hit = [a for a in data["alarms"] if a["id"].lower().startswith(ref)]
+    if not hit:
+        raise SystemExit("sd-alarms: no alarm %r" % ref)
+    if len(hit) > 1:
+        raise SystemExit("sd-alarms: %r matches %d alarms" % (ref, len(hit)))
+    return hit[0]
+
+
+# ------------------------------------------------------------------ the maths
+def next_occurrence(a, at):
+    """When this alarm next goes off at or after `at` (a snooze counts, and comes first)."""
+    su = parse_dt(a.get("snoozeUntil"))
+    if su and su > at:
+        return su
+    t = parse_time(a["time"])
+    days = a.get("days") or []
+    for d in range(0, 9):
+        day = (at + timedelta(days=d)).date()
+        if days and day.weekday() not in days:
+            continue
+        cand = datetime.combine(day, datetime.min.time()).replace(hour=t[0], minute=t[1])
+        if cand <= at:
+            continue
+        # a one-time alarm that already rang at this very minute is done
+        if not days and a.get("lastFire") == cand.isoformat(timespec="minutes"):
+            continue
+        return cand
+    return None
+
+
+def due_slot(a, at):
+    """The scheduled minute this alarm is inside right now (0-59 s), or None.
+    Looking at yesterday too is what makes a ring at 00:00:20 for a 00:00 alarm work."""
+    if not a.get("enabled"):
+        return None
+    t = parse_time(a["time"])
+    days = a.get("days") or []
+    for back in (0, 1):
+        day = (at - timedelta(days=back)).date()
+        cand = datetime.combine(day, datetime.min.time()).replace(hour=t[0], minute=t[1])
+        delta = (at - cand).total_seconds()
+        if not (0 <= delta < 60):
+            continue
+        if days and day.weekday() not in days:
+            continue
+        if a.get("lastFire") == cand.isoformat(timespec="minutes"):
+            return None
+        return cand
+    return None
+
+
+def public(a, at):
+    nxt = next_occurrence(a, at) if (a.get("enabled") or a.get("snoozeUntil")) else None
+    su = parse_dt(a.get("snoozeUntil"))
+    return {
+        "id": a["id"],
+        "time": a["time"],
+        "label": a["label"],
+        "enabled": a["enabled"],
+        "days": a["days"],
+        "days_text": days_text(a["days"]),
+        "snooze": a["snooze"],
+        "ringing": bool(a.get("ringingSince")),
+        "snoozing": bool(su and su > at),
+        "next": iso(nxt),
+        "next_human": human_delta((nxt - at).total_seconds()) if nxt else "",
+    }
+
+
+def snapshot(data, at, daemon=None):
+    alarms = sorted(data["alarms"], key=lambda a: (a["time"], a["label"]))
+    pubs = [public(a, at) for a in alarms]
+    live = [p for p in pubs if p["next"]]
+    nxt = min(live, key=lambda p: p["next"]) if live else None
+    ringing = [p for p in pubs if p["ringing"]]
+    return {
+        "alarms": pubs,
+        "ringing": ringing,
+        "next": nxt,
+        "daemon": daemon if daemon is not None else daemon_running(),
+        "now": iso(at),
+    }
+
+
+def claim(data, at):
+    """Fire everything due at `at`. Returns the alarms that started ringing now."""
+    fired = []
+    for a in data["alarms"]:
+        if a.get("ringingSince"):
+            since = parse_dt(a["ringingSince"]) or at
+            if (at - since).total_seconds() <= RING_MAX:
+                continue
+            # it rang itself out: stop, and a one-time alarm is spent
+            a.pop("ringingSince", None)
+            a.pop("snoozeUntil", None)
+            if not a.get("days"):
+                a["enabled"] = False
+            continue
+        if not a.get("enabled") and not a.get("snoozeUntil"):
+            continue
+        slot = None
+        su = parse_dt(a.get("snoozeUntil"))
+        if su and su <= at:
+            slot = "snooze"
+        else:
+            cand = due_slot(a, at)
+            if cand is not None:
+                slot = cand.isoformat(timespec="minutes")
+        if slot is None:
+            continue
+        a["ringingSince"] = iso(at)
+        if slot == "snooze":
+            a.pop("snoozeUntil", None)
+        else:
+            a["lastFire"] = slot
+        fired.append(a)
+    return fired
+
+
+# ------------------------------------------------------------------ sound + notification
+def sound_file():
+    home = os.path.expanduser("~")
+    for p in (os.path.join(home, ".local/share/sounds/snapdock/alarm.oga"),
+              os.path.join(home, ".local/share/sounds/snapdock/alarm.wav"),
+              "/usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga",
+              "/usr/share/sounds/freedesktop/stereo/bell.oga",
+              "/usr/share/sounds/freedesktop/stereo/complete.oga",
+              "/usr/share/sounds/freedesktop/stereo/dialog-information.oga"):
+        if os.path.exists(p):
+            return p
+    return None
+
+
+def play_sound(times=1):
+    """The alarm sound through whatever the desktop has. Silent if nothing can play it."""
+    if os.environ.get("SNAPDOCK_ALARMS_QUIET") == "1":
+        return False
+    snd = sound_file()
+    if not snd:
+        return False
+    players = [["pw-play"], ["paplay"], ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet"],
+               ["mpv", "--no-video", "--really-quiet"]]
+    if snd.endswith(".wav"):
+        players.insert(2, ["aplay", "-q"])
+    for cmd in players:
+        if not shutil.which(cmd[0]):
+            continue
+        try:
+            for _ in range(max(1, min(times, 5))):
+                subprocess.Popen(cmd + [snd], stdout=DEVNULL, stderr=DEVNULL,
+                                 stdin=DEVNULL, start_new_session=True)
+            return True
+        except OSError:
+            continue
+    return False
+
+
+def notify(title, body, urgent=False):
+    if os.environ.get("SNAPDOCK_ALARMS_QUIET") == "1":
+        return False
+    exe = shutil.which("notify-send")
+    if not exe:
+        return False
+    args = [exe, "-a", "SnapDock", "-t", "60000"]
+    if urgent:
+        args += ["-u", "critical", "-h", "string:x-canonical-private-synchronous:snapdock-alarm"]
+    args += [title or "SnapDock", body or ""]
+    try:
+        subprocess.Popen(args, stdout=DEVNULL, stderr=DEVNULL, stdin=DEVNULL, start_new_session=True)
+        return True
+    except OSError:
+        return False
+
+
+def ring(fired, at):
+    if not fired:
+        return
+    a = fired[0]
+    title = a["label"] or "Alarm"
+    body = "%s · %s" % (a["time"], days_text(a["days"]))
+    if len(fired) > 1:
+        body = "%d alarms · %s" % (len(fired), body)
+    notify(title, body, urgent=True)
+    play_sound(3)
+
+
+# ------------------------------------------------------------------ daemon
+def daemon_pid():
+    try:
+        with open(paths()["pid"], encoding="utf-8") as f:
+            return int(f.read().strip() or 0)
+    except (OSError, ValueError):
+        return 0
+
+
+def daemon_running():
+    pid = daemon_pid()
+    if not pid:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def cmd_run(args):
+    p = paths()
+    os.makedirs(p["dir"], exist_ok=True)
+    lock = open(p["daemon"], "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        sys.stderr.write("sd-alarms: the alarm daemon is already running\n")
+        return 0
+    with open(p["pid"], "w", encoding="utf-8") as f:
+        f.write(str(os.getpid()))
+    stop = {"v": False}
+
+    def bye(*_a):
+        stop["v"] = True
+
+    signal.signal(signal.SIGTERM, bye)
+    signal.signal(signal.SIGINT, bye)
+    print("sd-alarms: running (pid %d)" % os.getpid(), flush=True)
+    try:
+        while not stop["v"]:
+            at = datetime.now().replace(microsecond=0)
+            try:
+                with Lock(p["lock"]):
+                    data = load(p["file"])
+                    fired = claim(data, at)
+                    if fired:
+                        save(p["file"], data)
+                if fired:
+                    ring(fired, at)
+            except Exception as e:                                   # never die on one bad alarm
+                sys.stderr.write("sd-alarms: %s\n" % e)
+            time.sleep(max(0.05, 1 - (time.time() % 1)))
+    finally:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            lock.close()
+            os.unlink(p["pid"])
+        except OSError:
+            pass
+    return 0
+
+
+def cmd_stop(args):
+    pid = daemon_pid()
+    if not pid or not daemon_running():
+        print(json.dumps({"daemon": False, "stopped": False}))
+        return 0
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        pass
+    for _ in range(40):
+        if not daemon_running():
+            break
+        time.sleep(0.05)
+    print(json.dumps({"daemon": daemon_running(), "stopped": not daemon_running()}))
+    return 0
+
+
+# ------------------------------------------------------------------ commands
+def cmd_list(args):
+    at = clock_now(args)
+    with Lock(paths()["lock"]):
+        data = load(paths()["file"])
+        snap = snapshot(data, at)
+    emit(snap, args)
+    return 0
+
+
+def cmd_add(args):
+    at = clock_now(args)
+    hm = parse_time(args.time)
+    days = parse_days(args.days)
+    label = " ".join(args.label or []).strip() or (args.name or "")
+    a = norm({
+        "id": uuid.uuid4().hex[:6],
+        "time": fmt_time(hm),
+        "label": label,
+        "enabled": not args.off,
+        "days": days,
+        "snooze": args.snooze,
+        "created": iso(at),
+    })
+    with Lock(paths()["lock"]):
+        data = load(paths()["file"])
+        data["alarms"].append(a)
+        save(paths()["file"], data)
+        snap = snapshot(data, at)
+    out = {"ok": True, "id": a["id"], "alarm": public(a, at), "alarms": snap["alarms"], "next": snap["next"]}
+    emit(out, args)
+    return 0
+
+
+def cmd_rm(args):
+    at = clock_now(args)
+    with Lock(paths()["lock"]):
+        data = load(paths()["file"])
+        a = find(data, args.id)
+        data["alarms"] = [x for x in data["alarms"] if x["id"] != a["id"]]
+        save(paths()["file"], data)
+        snap = snapshot(data, at)
+    emit({"ok": True, "removed": a["id"], "alarms": snap["alarms"], "next": snap["next"]}, args)
+    return 0
+
+
+def cmd_switch(args, on):
+    at = clock_now(args)
+    with Lock(paths()["lock"]):
+        data = load(paths()["file"])
+        a = find(data, args.id)
+        a["enabled"] = on
+        if not on:
+            a.pop("ringingSince", None)
+            a.pop("snoozeUntil", None)
+        save(paths()["file"], data)
+        snap = snapshot(data, at)
+    emit({"ok": True, "alarm": public(a, at), "next": snap["next"]}, args)
+    return 0
+
+
+def cmd_snooze(args):
+    at = clock_now(args)
+    with Lock(paths()["lock"]):
+        data = load(paths()["file"])
+        a = find(data, args.id)
+        mins = args.minutes if args.minutes is not None else a.get("snooze", 9)
+        mins = max(1, min(60, int(mins)))
+        until = at + timedelta(minutes=mins)
+        a["snoozeUntil"] = iso(until)
+        a["enabled"] = True
+        a.pop("ringingSince", None)                # lastFire stays marked: the scheduled minute is done
+        save(paths()["file"], data)
+        snap = snapshot(data, at)
+    emit({"ok": True, "id": a["id"], "snoozed_until": iso(until), "minutes": mins,
+          "alarm": public(a, at), "next": snap["next"], "ringing": snap["ringing"]}, args)
+    return 0
+
+
+def cmd_dismiss(args):
+    at = clock_now(args)
+    with Lock(paths()["lock"]):
+        data = load(paths()["file"])
+        a = find(data, args.id)
+        a.pop("ringingSince", None)
+        a.pop("snoozeUntil", None)
+        if not a.get("days"):
+            a["enabled"] = False
+        save(paths()["file"], data)
+        snap = snapshot(data, at)
+    emit({"ok": True, "id": a["id"], "alarm": public(a, at), "next": snap["next"],
+          "ringing": snap["ringing"]}, args)
+    return 0
+
+
+def cmd_edit(args):
+    at = clock_now(args)
+    with Lock(paths()["lock"]):
+        data = load(paths()["file"])
+        a = find(data, args.id)
+        if args.time:
+            a["time"] = fmt_time(parse_time(args.time))
+        if args.label is not None:
+            a["label"] = args.label
+        if args.days is not None:
+            a["days"] = parse_days(args.days)
+        if args.snooze is not None:
+            a["snooze"] = max(1, min(60, int(args.snooze)))
+        if args.off:
+            a["enabled"] = False
+        elif args.on:
+            a["enabled"] = True
+        a.pop("ringingSince", None)
+        save(paths()["file"], data)
+        snap = snapshot(data, at)
+    emit({"ok": True, "alarm": public(a, at), "next": snap["next"]}, args)
+    return 0
+
+
+def cmd_next(args):
+    at = clock_now(args)
+    with Lock(paths()["lock"]):
+        data = load(paths()["file"])
+    live = [public(a, at) for a in data["alarms"] if a.get("enabled") or a.get("snoozeUntil")]
+    live = [p for p in live if p["next"]]
+    if not live:
+        emit({"none": True, "human": "No alarm set", "now": iso(at)}, args)
+        return 0
+    p = min(live, key=lambda x: x["next"])
+    at_dt = parse_dt(p["next"])
+    emit({"none": False, "id": p["id"], "time": p["time"], "label": p["label"],
+          "days": p["days"], "days_text": p["days_text"], "at": p["next"],
+          "in": int((at_dt - at).total_seconds()), "human": human_delta((at_dt - at).total_seconds()),
+          "snoozing": p["snoozing"], "now": iso(at)}, args)
+    return 0
+
+
+def cmd_tick(args):
+    """Claim every alarm due now, ring it (sound + notification) and report the whole state."""
+    at = clock_now(args)
+    with Lock(paths()["lock"]):
+        data = load(paths()["file"])
+        before = json.dumps(data["alarms"], sort_keys=True)
+        fired = claim(data, at)
+        if json.dumps(data["alarms"], sort_keys=True) != before:
+            save(paths()["file"], data)
+        snap = snapshot(data, at)
+    if fired and not args.quiet:
+        ring(fired, at)
+    snap["fired"] = [a["id"] for a in fired]
+    emit(snap, args)
+    return 0
+
+
+def cmd_ringing(args):
+    at = clock_now(args)
+    with Lock(paths()["lock"]):
+        data = load(paths()["file"])
+        snap = snapshot(data, at)
+    emit({"ringing": snap["ringing"], "now": iso(at)}, args)
+    return 0
+
+
+def cmd_chime(args):
+    title = args.title or "SnapDock"
+    body = args.body or ""
+    played = play_sound(2)
+    sent = notify(title, body, urgent=False)
+    print(json.dumps({"ok": True, "sound": played, "notified": sent}))
+    return 0
+
+
+def cmd_status(args):
+    at = clock_now(args)
+    with Lock(paths()["lock"]):
+        data = load(paths()["file"])
+        snap = snapshot(data, at)
+    pid = daemon_pid()
+    snap["daemon"] = daemon_running()
+    snap["pid"] = pid
+    emit(snap, args)
+    return 0
+
+
+def emit(obj, args):
+    if getattr(args, "text", False):
+        print(text_report(obj))
+    else:
+        print(json.dumps(obj, ensure_ascii=False, separators=(",", ":"), sort_keys=False))
+
+
+def text_report(o):
+    lines = []
+    alarms = o.get("alarms")
+    if alarms is None and o.get("alarm"):
+        alarms = [o["alarm"]]
+    if alarms is not None:
+        if not alarms:
+            lines.append("No alarms.  sd-alarms add 07:30 \"Wake up\" --days weekdays")
+        for a in alarms:
+            when = a["time"] + "  " + a["days_text"]
+            lines.append("%s  %-6s %-24s %s" % ("●" if a["enabled"] else "○", a["time"],
+                                                (a["label"] or "Alarm")[:24], a["days_text"]))
+        nxt = o.get("next")
+        if nxt:
+            lines.append("next: %s %s (%s)" % (nxt["time"], nxt["label"] or "Alarm", nxt["next_human"]))
+        elif alarms:
+            lines.append("next: none")
+        if o.get("ringing"):
+            lines.append("ringing: " + ", ".join(r["label"] or r["time"] for r in o["ringing"]))
+    elif "human" in o:
+        lines.append(o["human"] if o.get("none") else "%s %s · %s (%s)" % (o["time"], o["label"] or "Alarm", o["at"], o["human"]))
+    else:
+        lines.append(json.dumps(o, ensure_ascii=False))
+    return "\n".join(lines)
+
+
+# ------------------------------------------------------------------ self-test
+def self_test():
+    """The arithmetic the alarms stand on, in a throwaway state folder. Prints PASS/FAIL lines."""
+    tmp = tempfile.mkdtemp(prefix="sd-alarms-selftest.")
+    old_state, old_quiet = os.environ.get("SNAPDOCK_STATE"), os.environ.get("SNAPDOCK_ALARMS_QUIET")
+    os.environ["SNAPDOCK_STATE"] = tmp
+    os.environ["SNAPDOCK_ALARMS_QUIET"] = "1"
+    checks = []
+
+    def check(name, got, want):
+        ok = got == want
+        checks.append(ok)
+        print("%s %s" % ("PASS" if ok else "FAIL", name))
+        if not ok:
+            print("     got  %r\n     want %r" % (got, want))
+
+    try:
+        # 2026-03-10 is a Tuesday
+        tue = datetime(2026, 3, 10, 9, 30)
+        a = norm({"time": "07:30", "days": [0, 1, 2, 3, 4]})
+        check("next on a weekday morning tomorrow (rollover)", iso(next_occurrence(a, tue)), "2026-03-11T07:30:00")
+        check("next later today", iso(next_occurrence(a, datetime(2026, 3, 10, 6, 0))), "2026-03-10T07:30:00")
+        check("weekdays skip the weekend", iso(next_occurrence(a, datetime(2026, 3, 14, 9, 0))), "2026-03-16T07:30:00")
+        wed = norm({"time": "06:15", "days": [2]})
+        check("only Wednesday", iso(next_occurrence(wed, tue)), "2026-03-11T06:15:00")
+        oneshot = norm({"time": "08:00", "days": []})
+        check("one-time alarm later today", iso(next_occurrence(oneshot, datetime(2026, 3, 10, 7, 0))), "2026-03-10T08:00:00")
+        check("one-time alarm after its time is tomorrow", iso(next_occurrence(oneshot, datetime(2026, 3, 10, 9, 0))), "2026-03-11T08:00:00")
+        check("due inside its minute", due_slot(norm({"time": "09:30", "days": [1]}), datetime(2026, 3, 10, 9, 30, 20)) is not None, True)
+        check("not due a minute later", due_slot(norm({"time": "09:30", "days": [1]}), datetime(2026, 3, 10, 9, 31, 1)), None)
+        # snooze math
+        s = norm({"time": "07:30", "days": [1], "snooze": 9})
+        s["ringingSince"] = iso(tue)
+        s["snoozeUntil"] = iso(tue + timedelta(minutes=9))
+        s.pop("ringingSince")
+        check("snooze comes before the next repeat", iso(next_occurrence(s, tue)), "2026-03-10T09:39:00")
+        check("snooze wording", human_delta(540), "in 9 min")
+        # the file through a real add/list round-trip
+        import io
+        import contextlib
+
+        def cli(argv):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                main(["sd-alarms"] + argv)
+            return json.loads(buf.getvalue())
+
+        out = cli(["add", "07:30", "Wake", "up", "--days", "tue,wed", "--snooze", "10", "--now", "2026-03-10T09:30"])
+        check("add keeps the label", out["alarm"]["label"], "Wake up")
+        check("add keeps the days", out["alarm"]["days"], [1, 2])
+        out = cli(["list", "--now", "2026-03-10T09:30"])
+        check("list has one alarm", len(out["alarms"]), 1)
+        out = cli(["next", "--now", "2026-03-10T09:30"])
+        check("next is tomorrow's 07:30", out["at"], "2026-03-11T07:30:00")
+        out = cli(["tick", "--now", "2026-03-11T07:30"])
+        check("tick fires it", len(out["ringing"]), 1)
+        out = cli(["snooze", out["ringing"][0]["id"], "5", "--now", "2026-03-11T07:30"])
+        check("snooze silences it", out["ringing"], [])
+        out = cli(["tick", "--now", "2026-03-11T07:34"])
+        check("snooze has not rung yet", out["ringing"], [])
+        out = cli(["tick", "--now", "2026-03-11T07:35"])
+        check("snooze rings when it is up", len(out["ringing"]), 1)
+        out = cli(["dismiss", out["ringing"][0]["id"], "--now", "2026-03-11T07:35"])
+        check("dismiss stops it", out["ringing"], [])
+        check("state file is valid JSON", isinstance(load(paths()["file"]), dict), True)
+    except SystemExit as e:
+        checks.append(False)
+        print("FAIL self-test stopped early (%s)" % e)
+    finally:
+        for k, v in (("SNAPDOCK_STATE", old_state), ("SNAPDOCK_ALARMS_QUIET", old_quiet)):
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("%d checks, %d passed" % (len(checks), sum(1 for c in checks if c)))
+    return 0 if checks and all(checks) else 1
+
+
+# ------------------------------------------------------------------ the CLI
+def build_parser():
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--now", help="pretend it is this time (2026-03-10T07:30)")
+    common.add_argument("--state", help="state folder (default ~/.local/state/snapdock)")
+    common.add_argument("--text", action="store_true", help="human lines instead of JSON")
+
+    p = argparse.ArgumentParser(prog="sd-alarms", description="SnapDock alarms: many alarms, repeat days, snooze.")
+    sub = p.add_subparsers(dest="cmd")
+
+    for name in ("list", "ls"):
+        sub.add_parser(name, parents=[common], help="every alarm, the next one, what is ringing")
+    a = sub.add_parser("add", parents=[common], help="add an alarm")
+    a.add_argument("time", help="HH:MM")
+    a.add_argument("label", nargs="*", help="what it is for")
+    a.add_argument("--days", help="mon,tue | weekdays | weekend | all (default: once)")
+    a.add_argument("--snooze", type=int, default=9, help="snooze length in minutes (default 9)")
+    a.add_argument("--off", action="store_true", help="add it switched off")
+    a.add_argument("--label-opt", dest="name", help="the label, as an option")
+    for name in ("rm", "remove", "delete"):
+        r = sub.add_parser(name, parents=[common], help="remove an alarm")
+        r.add_argument("id")
+    for name in ("on", "off"):
+        s = sub.add_parser(name, parents=[common], help="switch an alarm on/off")
+        s.add_argument("id")
+    sn = sub.add_parser("snooze", parents=[common], help="snooze a ringing alarm")
+    sn.add_argument("id")
+    sn.add_argument("minutes", nargs="?", type=int, help="default: the alarm's own snooze length")
+    d = sub.add_parser("dismiss", parents=[common], help="stop a ringing alarm")
+    d.add_argument("id")
+    ed = sub.add_parser("edit", parents=[common], help="change an alarm's time, label, days or snooze")
+    ed.add_argument("id")
+    ed.add_argument("--time")
+    ed.add_argument("--label")
+    ed.add_argument("--days")
+    ed.add_argument("--snooze", type=int)
+    ed.add_argument("--on", action="store_true")
+    ed.add_argument("--off", action="store_true")
+    sub.add_parser("next", parents=[common], help="the next alarm due")
+    t = sub.add_parser("tick", parents=[common], help="fire what is due (the QML timer calls this)")
+    t.add_argument("--quiet", action="store_true", help="report only, no sound or notification")
+    sub.add_parser("due", parents=[common], help="alias of tick")
+    sub.add_parser("ringing", parents=[common], help="what is ringing now")
+    c = sub.add_parser("chime", parents=[common], help="the completion sound + notification")
+    c.add_argument("title", nargs="?", help="notification title")
+    c.add_argument("body", nargs="?", help="notification body")
+    sub.add_parser("run", parents=[common], help="the daemon")
+    sub.add_parser("stop", parents=[common], help="stop the daemon")
+    sub.add_parser("status", parents=[common], help="daemon / next / ringing")
+    sub.add_parser("self-test", parents=[common], help="checks of the alarm maths")
+    sub.add_parser("selftest", parents=[common], help="alias of self-test")
+    sub.add_parser("help", parents=[common])
+    return p
+
+
+def main(argv):
+    parser = build_parser()
+    args = parser.parse_args(argv[1:])
+    if args.state:
+        os.environ["SNAPDOCK_STATE"] = args.state
+    cmd = args.cmd or "list"
+    if cmd in ("list", "ls"):
+        return cmd_list(args)
+    if cmd == "add":
+        return cmd_add(args)
+    if cmd in ("rm", "remove", "delete"):
+        return cmd_rm(args)
+    if cmd == "on":
+        return cmd_switch(args, True)
+    if cmd == "off":
+        return cmd_switch(args, False)
+    if cmd == "snooze":
+        return cmd_snooze(args)
+    if cmd == "dismiss":
+        return cmd_dismiss(args)
+    if cmd == "edit":
+        return cmd_edit(args)
+    if cmd == "next":
+        return cmd_next(args)
+    if cmd in ("tick", "due"):
+        return cmd_tick(args)
+    if cmd == "ringing":
+        return cmd_ringing(args)
+    if cmd == "chime":
+        return cmd_chime(args)
+    if cmd == "run":
+        return cmd_run(args)
+    if cmd == "stop":
+        return cmd_stop(args)
+    if cmd == "status":
+        return cmd_status(args)
+    if cmd in ("self-test", "selftest"):
+        return self_test()
+    if cmd == "help":
+        parser.print_help()
+        return 0
+    parser.print_help()
+    return 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv))
+    except BrokenPipeError:
+        sys.exit(0)
+    except KeyboardInterrupt:
+        sys.exit(130)

@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# SnapDock top bar supervisor. One job: keep the bar alive, and make sure YOU always have a bar.
+#   snapdock-bar run       foreground (the systemd unit runs this): start the bar, hide the stock Omarchy bar once ours is really on screen,
+#                          watch it, and if it dies or stops answering, exit non-zero so the unit restarts it
+#   snapdock-bar restore   bring the stock Omarchy bar back (the unit runs this every time the bar stops, for any reason)
+#   snapdock-bar status    one line: running / stopped, stock bar hidden / shown
+# No root, no hooks, no network. It only starts the bar's own quickshell, answers with ipc on the local socket, and touches ONE flag file that
+# Omarchy itself defines for "hide the bar" (it never edits ~/.config/hypr or any Omarchy file).
+set -u
+HERE="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+LIB="${SNAPDOCK_LIB:-$HERE}"
+# test hooks are inert in an installed copy: nothing that can set the environment can redirect the bar to another folder
+case "$(readlink -f "$0")" in /usr/share/snapdock/*) LIB=/usr/share/snapdock; unset SNAPDOCK_BAR_FLAG SNAPDOCK_BAR_PING_SECS ;; esac
+BAR_DIR="$LIB/bar"; [ -d "$BAR_DIR" ] || BAR_DIR=/usr/share/snapdock/bar
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}"
+FLAG="${SNAPDOCK_BAR_FLAG:-$STATE/omarchy/toggles/bar-off}"      # Omarchy: this file present = stock bar hidden
+LOG_DIR="$STATE/snapdock"; mkdir -p "$LOG_DIR"; LOG="$LOG_DIR/snapdock-bar.log"
+PING_SECS="${SNAPDOCK_BAR_PING_SECS:-10}"
+export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-1}"
+say(){ echo "$(date '+%F %T') snapdock-bar: $*" >>"$LOG"; }
+
+poke_stock(){ command -v omarchy-shell >/dev/null 2>&1 && timeout 5 omarchy-shell -q omarchy.bar syncHidden >/dev/null 2>&1; true; }
+SET="${XDG_CONFIG_HOME:-$HOME/.config}/snapdock/settings.json"
+MARK="$LOG_DIR/stock-hidden-by-snapdock"      # present = SnapDock itself hid the stock bar (a flag you set yourself is never removed)
+# "Replace the Omarchy bar" (Settings > Top bar) is OFF by default (4.0.0-51): the Omarchy bar, with all your plugins, is never hidden unless you switch this on.
+# Switch it on and the SnapDock bar takes its place while it runs; off, both show. Either way the stock bar returns by itself whenever ours stops, crashes or freezes.
+want_hide(){ [ "$(python3 -c 'import json,sys
+try: print("1" if json.load(open(sys.argv[1])).get("hideStockBar") is True else "0")
+except Exception: print("0")' "$SET" 2>/dev/null)" = 1 ]; }
+hide_stock(){ mkdir -p "$(dirname "$FLAG")" && : >"$FLAG"; : >"$MARK"; poke_stock; say "stock bar hidden (your setting)"; }
+show_stock(){ if [ -f "$MARK" ]; then rm -f "$FLAG" "$MARK"; poke_stock; say "stock bar shown"; fi; }
+ping_bar(){ [ "$(timeout 4 quickshell ipc -p "$BAR_DIR" call snapdockbar ping 2>/dev/null)" = "pong" ]; }
+bar_layer_up(){   # is our bar really on screen? (needs the compositor link; without it, a good ping is enough)
+  command -v hyprctl >/dev/null 2>&1 && [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ] || return 0
+  hyprctl layers 2>/dev/null | grep -q "namespace: snapdock-bar"
+}
+
+case "${1:-}" in
+  run)
+    command -v quickshell >/dev/null 2>&1 || { say "quickshell is not installed"; exit 1; }
+    # a second copy would draw a second bar on top of the first
+    pgrep -f "quickshell.*-p $BAR_DIR" >/dev/null && { say "already running"; exit 0; }
+    trap 'show_stock' EXIT
+    say "starting ($BAR_DIR)"
+    quickshell -n -p "$BAR_DIR" >>"$LOG" 2>&1 &
+    QS=$!
+    up=0
+    for _ in $(seq 1 30); do
+      kill -0 $QS 2>/dev/null || { say "the bar exited while starting"; exit 1; }
+      ping_bar && bar_layer_up && { up=1; break; }
+      sleep 0.5
+    done
+    [ $up = 1 ] || { say "the bar never came up: leaving the stock bar alone"; kill -TERM $QS 2>/dev/null; exit 1; }
+    want_hide && hide_stock
+    miss=0; t=0
+    while kill -0 $QS 2>/dev/null; do          # looks at the bar every second (a crash is noticed at once), asks it a question every $PING_SECS
+      sleep 1; t=$((t+1))
+      [ $t -lt "$PING_SECS" ] && continue
+      t=0
+      if want_hide; then [ -f "$MARK" ] && [ -f "$FLAG" ] || hide_stock; else [ -f "$MARK" ] && show_stock; fi
+      if ping_bar; then miss=0; else miss=$((miss+1)); say "no answer ($miss/3)"; fi
+      if [ $miss -ge 3 ]; then say "the bar is stuck: stopping it so the stock bar returns and the unit restarts it"; kill -KILL $QS 2>/dev/null; exit 1; fi
+    done
+    wait $QS; rc=$?
+    say "the bar stopped (exit $rc)"
+    exit $([ "$rc" = 0 ] && echo 0 || echo 1) ;;
+  restore) show_stock; echo "stock bar restored" ;;       # only undoes what SnapDock itself hid
+  status)
+    if pgrep -f "quickshell.*-p $BAR_DIR" >/dev/null; then r="running"; else r="stopped"; fi
+    if [ -f "$FLAG" ]; then h="stock bar hidden"; else h="stock bar shown"; fi
+    echo "$r, $h" ;;
+  *) echo "usage: snapdock-bar run|restore|status" >&2; exit 64 ;;
+esac

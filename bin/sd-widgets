@@ -1,0 +1,463 @@
+#!/usr/bin/env python3
+"""sd-widgets: backend of the SnapDock 4.0 Wallpapers and Screensavers cards (stdlib only).
+Ported from the 3.5.7 bash helper; only the wallpaper + screensaver parts and the thumbnail cache.
+Every command prints JSON on stdout; errors go to stderr with a non-zero exit. It never writes
+SnapDock's settings (the cards do that through sd-settings).
+
+  sd-widgets wallpapers               JSON list: {path,name,thumb,ready,source,current}. Cheap: never makes thumbnails.
+  sd-widgets thumbs                   make the missing thumbnails ONE AT A TIME (current picture first, niced),
+                                      one JSON line per finished thumbnail: {"path":..,"thumb":..}
+  sd-widgets wallpaper set <file>     use this picture (omarchy-theme-bg-set)
+  sd-widgets wallpaper next|random    step through the list / pick another one
+  sd-widgets wallpaper add [file]     copy a picture into SnapDock's folder and use it (no file: open the file chooser)
+  sd-widgets wallpaper current        the picture in use
+  sd-widgets screensaver list         every screensaver found on this computer
+  sd-widgets screensaver preview <id> show one now (never locks the screen)
+  sd-widgets screensaver stop         stop whatever is showing
+  sd-widgets screensaver next         stop, then show the next ticked one (order = screensaver.enabled)
+  sd-widgets screensaver status       what is running now
+  sd-widgets screensaver apply        push screensaver.idle to the Omarchy Store screensaver's own wait setting
+  sd-widgets pick-file [--title T] [--ext "png jpg"]   file chooser (portal / zenity / yad); prints {"path":..}
+Settings it READS: screensaver.enabled / screensaver.idle (from ~/.config/snapdock/settings.json).
+"""
+# --- SECURITY: test hooks are inert in an installed copy. The environment variables below exist only so the test-suite can point this tool at a fake
+# server, a fake tool or a temp folder. In the INSTALLED package (/usr/share/snapdock) they are removed before anything reads them, so nothing that can
+# set the dock's environment (a poisoned environment.d file, a user unit) can redirect a request, swap a tool for another program or change what runs.
+import os as _os
+if _os.path.realpath(__file__).startswith("/usr/share/snapdock/"):
+    for _k in [k for k in _os.environ if k.startswith(("SD_", "SNAPDOCK_ALARMS_", "SNAPDOCK_STORE", "SNAPDOCK_STATE", "SNAPDOCK_CATALOG")) or k in ("WHISPER_CLI", "GGML_BACKEND_PATH", "LANMOUSE_BIN", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "PYTHONHTTPSVERIFY")]:
+        del _os.environ[_k]
+
+import hashlib, json, os, random, re, shlex, shutil, subprocess, sys, tempfile
+
+HOME = os.path.expanduser("~")
+CONF = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "snapdock")
+STATE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state"), "snapdock")
+CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache"), "snapdock")
+SHARE = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local/share"), "snapdock")
+SETTINGS = os.path.join(CONF, "settings.json")
+WALL_DIR = os.path.join(SHARE, "wallpapers")
+THUMBS = os.path.join(CACHE, "thumbs")
+OMARCHY_STATE = os.path.join(HOME, ".local/state/omarchy")
+BRANDING = os.path.join(HOME, ".config/omarchy/branding")
+SAVER_DIR = os.path.join(CONF, "screensavers")
+STORE_PLUGIN = os.path.join(HOME, ".config/omarchy/plugins/omarchy-store-screensaver")
+STORE_CFG = os.path.join(HOME, ".config/omarchy-store-screensaver/settings.json")
+if "OMARCHY_PATH" not in os.environ and os.path.isdir("/usr/share/omarchy"):
+    os.environ["OMARCHY_PATH"] = "/usr/share/omarchy"     # omarchy-shell / launch-screensaver need it; a dock started outside the session may lack it
+EXTS = (".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp")
+SAVER_LOG = os.path.join(STATE, "screensaver.log")
+
+
+class Fail(Exception):
+    pass
+
+
+def have(cmd):
+    return shutil.which(cmd) is not None
+
+
+def out(obj):
+    print(json.dumps(obj, ensure_ascii=False))
+
+
+def read_setting(key, default):
+    try:
+        with open(SETTINGS) as f:
+            return json.load(f).get(key, default)
+    except (OSError, ValueError):
+        return default
+
+
+def pretty(path):
+    n = os.path.splitext(os.path.basename(path))[0]
+    n = re.sub(r"^\d+-", "", n)
+    n = re.sub(r"[-_]", " ", n)
+    return re.sub(r"\b(\w)", lambda m: m.group(1).upper(), n)
+
+
+# ------------------------------------------------------------------ wallpapers
+def theme_name():
+    try:
+        with open(os.path.join(OMARCHY_STATE, "current/theme.name")) as f:
+            return f.read().strip() or "default"
+    except OSError:
+        return "default"
+
+
+def current_wall():
+    p = os.path.join(OMARCHY_STATE, "current/background")
+    return os.path.realpath(p) if os.path.lexists(p) else ""
+
+
+def wall_dirs():
+    """(directory, source label): the theme's own, then the user's per-theme folder, then SnapDock's."""
+    return [(os.path.join(OMARCHY_STATE, "current/theme/backgrounds"), "theme"),
+            (os.path.join(HOME, ".config/omarchy/backgrounds", theme_name()), "mine"),
+            (WALL_DIR, "mine")]
+
+
+def wall_list():
+    seen, res = set(), []
+    for d, src in wall_dirs():
+        try:
+            names = sorted(os.listdir(d))
+        except OSError:
+            continue
+        for n in names:
+            p = os.path.join(d, n)
+            if not n.lower().endswith(EXTS) or not os.path.isfile(p):
+                continue
+            rp = os.path.realpath(p)
+            if p in seen or rp in seen:
+                continue
+            seen.add(p); seen.add(rp)
+            res.append((p, src))
+    return res
+
+
+def thumb_path(p):
+    return os.path.join(THUMBS, hashlib.md5(p.encode()).hexdigest()[:16] + ".jpg")
+
+
+def thumb_ready(p):
+    t = thumb_path(p)
+    try:
+        return os.path.getmtime(t) >= os.path.getmtime(p) and os.path.getsize(t) > 0
+    except OSError:
+        return False
+
+
+def make_thumb(p):
+    """Create the cached thumbnail (atomic). Returns the thumbnail path, or the original when no tool works."""
+    t = thumb_path(p)
+    if thumb_ready(p):
+        return t
+    os.makedirs(THUMBS, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=THUMBS, suffix=".jpg", prefix=".t-")
+    os.close(fd)
+    try:
+        if have("magick"):
+            r = subprocess.run(["magick", "-limit", "thread", "1", p + "[0]", "-auto-orient", "-thumbnail", "320x180^",
+                                "-gravity", "center", "-extent", "320x180", "-quality", "82", "jpeg:" + tmp],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60)
+            if r.returncode != 0:
+                sys.stderr.write("sd-widgets: thumbnail failed for %s: %s\n" % (p, r.stderr.decode(errors="replace").strip()))
+                return p
+        else:
+            return p            # no ImageMagick: the card falls back to the picture itself, decoded small
+        os.replace(tmp, t)
+        return t
+    except subprocess.TimeoutExpired:
+        sys.stderr.write("sd-widgets: thumbnail timed out for %s\n" % p)
+        return p
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def cmd_wallpapers():
+    cur = current_wall()
+    res = []
+    for p, src in wall_list():
+        res.append({"path": p, "name": pretty(p), "thumb": thumb_path(p), "ready": thumb_ready(p),
+                    "source": src, "current": os.path.realpath(p) == cur})
+    out(res)
+
+
+def cmd_thumbs():
+    try:
+        os.nice(10)
+    except OSError:
+        pass
+    cur = current_wall()
+    items = [p for p, _ in wall_list()]
+    items.sort(key=lambda p: 0 if os.path.realpath(p) == cur else 1)     # stable: current first
+    for p in items:
+        if thumb_ready(p):
+            continue
+        t = make_thumb(p)
+        print(json.dumps({"path": p, "thumb": t}), flush=True)
+
+
+def wall_set(f):
+    if not f or not os.path.isfile(f):
+        raise Fail("no such image: %s" % f)
+    if have("omarchy-theme-bg-set"):
+        r = subprocess.run(["omarchy-theme-bg-set", f], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        if r.returncode != 0:
+            raise Fail("omarchy-theme-bg-set failed: " + r.stderr.decode(errors="replace").strip())
+    else:
+        link = os.path.join(OMARCHY_STATE, "current/background")
+        os.makedirs(os.path.dirname(link), exist_ok=True)
+        tmp = link + ".sd-tmp"
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+        os.symlink(os.path.realpath(f), tmp)
+        os.replace(tmp, link)
+    out({"ok": True, "path": f, "current": current_wall()})
+
+
+def wall_step(mode):
+    allp = [p for p, _ in wall_list()]
+    if not allp:
+        raise Fail("no wallpapers found")
+    cur = current_wall()
+    idx = next((i for i, p in enumerate(allp) if os.path.realpath(p) == cur), -1)
+    if mode == "random" and len(allp) > 1:
+        k = idx
+        while k == idx:
+            k = random.randrange(len(allp))
+    else:
+        k = (idx + 1) % len(allp)
+    wall_set(allp[k])
+
+
+def pick_file(title="Choose a file", ext=""):
+    exts = ext.split()
+    if have("omarchy-file-select"):
+        cmd = ["omarchy-file-select", "--title", title] + (["--extensions", ext] if exts else [])
+    elif have("zenity"):
+        cmd = ["zenity", "--file-selection", "--title=" + title]
+        if exts:
+            cmd.append("--file-filter=" + " ".join("*.%s *.%s" % (e, e.upper()) for e in exts))
+    elif have("yad"):
+        cmd = ["yad", "--file", "--title=" + title]
+    else:
+        raise Fail("no file chooser available (needs omarchy-file-select, zenity or yad); type a path instead")
+    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if r.stderr.strip():
+        sys.stderr.write("sd-widgets: file chooser: " + r.stderr.decode(errors="replace").strip() + "\n")
+    path = r.stdout.decode(errors="replace").strip().splitlines()
+    if r.returncode != 0 or not path:
+        raise Fail("nothing chosen")
+    return path[0]
+
+
+def wall_add(f=None):
+    if not f:
+        f = pick_file("Add a wallpaper", "jpg jpeg png webp gif bmp")
+    f = os.path.expanduser(f)
+    if not os.path.isfile(f):
+        raise Fail("no such image: %s" % f)
+    if not f.lower().endswith(EXTS):
+        raise Fail("not a picture I can show (jpg, png, webp, gif, bmp): %s" % f)
+    os.makedirs(WALL_DIR, exist_ok=True)
+    dest = os.path.join(WALL_DIR, os.path.basename(f))
+    if os.path.realpath(f) != os.path.realpath(dest):
+        shutil.copyfile(f, dest)
+    wall_set(dest)
+
+
+# ------------------------------------------------------------------ screensavers
+def saver_list():
+    items = []
+    if os.path.isdir(STORE_PLUGIN):
+        items.append({"id": "store", "name": "Omarchy Store Screensaver", "hint": "Glowing ribbons in your colours", "kind": "plugin"})
+    if have("omarchy-launch-screensaver"):
+        hint = "Omarchy's text animation"
+        try:
+            if os.path.getsize(os.path.join(BRANDING, "screensaver.txt")) > 0:
+                hint += ", with your branding"
+        except OSError:
+            pass
+        items.append({"id": "omarchy", "name": "Omarchy Screensaver", "hint": hint, "kind": "omarchy"})
+    try:
+        names = sorted(os.listdir(BRANDING))
+    except OSError:
+        names = []
+    for n in names:
+        if re.match(r"^screensaver-.*\.txt$", n):
+            p = os.path.join(BRANDING, n)
+            items.append({"id": "text:" + n[:-4], "name": pretty(p), "hint": "Your own text animation", "kind": "text", "path": p})
+    try:
+        names = sorted(os.listdir(SAVER_DIR))
+    except OSError:
+        names = []
+    for n in names:
+        p = os.path.join(SAVER_DIR, n)
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            items.append({"id": "custom:" + n, "name": pretty(p), "hint": "Your own screensaver program", "kind": "custom", "path": p})
+    out(items)
+
+
+def detach(argv):
+    """Start a program in its own session; its stderr goes to the saver log (never swallowed)."""
+    os.makedirs(STATE, exist_ok=True)
+    log = open(SAVER_LOG, "ab")
+    subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, close_fds=True)
+
+
+def shell_call(*args):
+    if not have("omarchy-shell"):
+        raise Fail("the Omarchy shell (omarchy-shell) is not installed")
+    r = subprocess.run(["omarchy-shell"] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+    if r.stderr.strip():
+        sys.stderr.write("sd-widgets: omarchy-shell: " + r.stderr.decode(errors="replace").strip() + "\n")
+    return r
+
+
+def saver_stop(quiet_json=True):
+    if have("omarchy-shell"):
+        subprocess.run(["omarchy-shell", "-q", "omarchy-store-screensaver", "hide"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+    for pat in (r"--(class|app-id)=org\.omarchy\.screensaver",):
+        subprocess.run(["pkill", "-f", "--", pat], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["pkill", "-x", "ttfx"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if quiet_json:
+        out({"ok": True, "stopped": True})
+
+
+def saver_preview(sid, emit=True):
+    if sid == "store":
+        r = shell_call("omarchy-store-screensaver", "test")
+        if r.returncode != 0:
+            raise Fail("the Omarchy Store screensaver did not start (is the Omarchy shell running?)")
+    elif sid == "omarchy":
+        if not have("omarchy-launch-screensaver"):
+            raise Fail("Omarchy's screensaver is not installed")
+        detach(["omarchy-launch-screensaver", "force"])        # 'force' = show now; it does not lock
+    elif sid.startswith("text:"):
+        f = os.path.join(BRANDING, sid[5:] + ".txt")
+        if not os.path.isfile(f):
+            raise Fail("missing " + f)
+        if not have("ttfx"):
+            raise Fail("text screensavers need ttfx")
+        term = ""
+        if have("xdg-terminal-exec"):
+            term = subprocess.run(["xdg-terminal-exec", "--print-id"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout.decode().strip()
+        omp = os.environ.get("OMARCHY_PATH", "/usr/share/omarchy")
+        ttfx = ["ttfx", "-i", f, "--frame-rate", "120", "--canvas-width", "0", "--canvas-height", "0",
+                "--reuse-canvas", "--anchor-canvas", "c", "--anchor-text", "c", "--random-effect", "--no-eol"]
+        if "Alacritty" in term:
+            detach(["alacritty", "--class=org.omarchy.screensaver", "--config-file", omp + "/default/alacritty/screensaver.toml", "-e"] + ttfx)
+        elif "foot" in term or not term:
+            detach(["foot", "--app-id=org.omarchy.screensaver", "--config=" + omp + "/default/foot/screensaver.ini", "-e", "bash", "-c",
+                    " ".join(map(shlex.quote, ttfx)) + "; read -n1 -t 1"])
+        else:
+            raise Fail("text screensavers need Foot or Alacritty")
+    elif sid.startswith("custom:"):
+        p = os.path.join(SAVER_DIR, sid[7:])
+        if "/" in sid[7:] or not os.access(p, os.X_OK):
+            raise Fail("missing " + p)
+        detach([p])
+    else:
+        raise Fail("unknown screensaver: " + sid)
+    if emit:
+        out({"ok": True, "showing": sid})
+
+
+def saver_next():
+    enabled = read_setting("screensaver.enabled", [])
+    if not isinstance(enabled, list) or not enabled:
+        raise Fail("no screensaver is ticked")
+    sf = os.path.join(STATE, "screensaver.json")
+    try:
+        with open(sf) as f:
+            i = int(json.load(f).get("index", -1))
+    except (OSError, ValueError, TypeError):
+        i = -1
+    i = (i + 1) % len(enabled)
+    os.makedirs(STATE, exist_ok=True)
+    with open(sf, "w") as f:
+        json.dump({"index": i}, f)
+    saver_stop(False)
+    saver_preview(str(enabled[i]), emit=False)
+    out({"ok": True, "showing": enabled[i], "index": i})
+
+
+def saver_status():
+    res = {"store": None, "omarchy": False, "ttfx": False}
+    if have("omarchy-shell") and os.path.isdir(STORE_PLUGIN):
+        r = subprocess.run(["omarchy-shell", "omarchy-store-screensaver", "status"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+        txt = r.stdout.decode(errors="replace").strip()
+        try:
+            res["store"] = json.loads(txt)
+        except ValueError:
+            res["store"] = txt
+        res["store_exit"] = r.returncode
+        if r.stderr.strip():
+            sys.stderr.write("sd-widgets: omarchy-shell: " + r.stderr.decode(errors="replace").strip() + "\n")
+    res["omarchy"] = subprocess.run(["pgrep", "-f", r"[-]-(class|app-id)=org\.omarchy\.screensaver"], stdout=subprocess.DEVNULL).returncode == 0
+    res["ttfx"] = subprocess.run(["pgrep", "-x", "ttfx"], stdout=subprocess.DEVNULL).returncode == 0
+    out(res)
+
+
+def saver_apply():
+    """Write screensaver.idle (minutes) into the Omarchy Store screensaver's own settings (waitMinutes) when it is installed."""
+    idle = read_setting("screensaver.idle", 5)
+    try:
+        idle = int(idle)
+    except (TypeError, ValueError):
+        idle = 5
+    done = []
+    if os.path.isdir(STORE_PLUGIN):
+        try:
+            with open(STORE_CFG) as f:
+                cfg = json.load(f)
+            if not isinstance(cfg, dict):
+                cfg = {}
+        except (OSError, ValueError):
+            cfg = {}
+        cfg["waitMinutes"] = idle
+        os.makedirs(os.path.dirname(STORE_CFG), exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(STORE_CFG))
+        with os.fdopen(fd, "w") as f:
+            json.dump(cfg, f, indent=2)
+        os.replace(tmp, STORE_CFG)
+        done.append("store screensaver waits %d min" % idle)
+    out({"ok": True, "idle": idle, "applied": done})
+
+
+# ------------------------------------------------------------------ dispatch
+def main(a):
+    if not a:
+        print(__doc__, file=sys.stderr)
+        return 2
+    c, rest = a[0], a[1:]
+    sub = rest[0] if rest else ""
+    arg = rest[1] if len(rest) > 1 else ""
+    if c == "wallpapers":
+        cmd_wallpapers()
+    elif c == "thumbs":
+        cmd_thumbs()
+    elif c == "wallpaper":
+        if sub == "set": wall_set(arg)
+        elif sub in ("next", "random"): wall_step(sub)
+        elif sub == "add": wall_add(arg or None)
+        elif sub == "current": out({"path": current_wall()})
+        else: raise Fail("wallpaper set|next|random|add|current")
+    elif c == "screensaver":
+        if sub == "list": saver_list()
+        elif sub == "preview":
+            if not arg: raise Fail("screensaver preview <id>")
+            saver_preview(arg)
+        elif sub == "stop": saver_stop()
+        elif sub == "next": saver_next()
+        elif sub == "status": saver_status()
+        elif sub == "apply": saver_apply()
+        else: raise Fail("screensaver list|preview <id>|stop|next|status|apply")
+    elif c == "pick-file":
+        title, ext, i = "Choose a file", "", 0
+        while i < len(rest):
+            if rest[i] == "--title" and i + 1 < len(rest): title = rest[i + 1]; i += 1
+            elif rest[i] == "--ext" and i + 1 < len(rest): ext = rest[i + 1]; i += 1
+            i += 1
+        out({"path": pick_file(title, ext)})
+    else:
+        print(__doc__, file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Fail as e:
+        print("sd-widgets: %s" % e, file=sys.stderr)
+        sys.exit(1)
+    except subprocess.TimeoutExpired as e:
+        print("sd-widgets: timed out: %s" % e.cmd, file=sys.stderr)
+        sys.exit(1)
+    except BrokenPipeError:
+        sys.exit(0)

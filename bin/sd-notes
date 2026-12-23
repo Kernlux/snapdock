@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""sd-notes — SnapDock's sticky notes store (one JSON file per note, Python standard library).
+
+  sd-notes list                    every note, newest first (JSON array)
+  sd-notes get <id>                one note (JSON)
+  sd-notes new [colour]            make a note (JSON of the new note)
+  sd-notes text <id> <text>        change the text (the title is its first line)
+  sd-notes color <id> <colour>     yellow | pink | blue | green | purple
+  sd-notes pin <id> true|false     show it on the desktop / take it off
+  sd-notes pos <id> <x> <y>        where the pinned note sits on the screen
+  sd-notes delete <id>
+
+Notes live in ~/.local/share/snapdock/notes/<id>.json:
+  { "id", "text", "color", "pinned", "x", "y", "created", "updated" }
+"""
+# --- SECURITY: test hooks are inert in an installed copy. The environment variables below exist only so the test-suite can point this tool at a fake
+# server, a fake tool or a temp folder. In the INSTALLED package (/usr/share/snapdock) they are removed before anything reads them, so nothing that can
+# set the dock's environment (a poisoned environment.d file, a user unit) can redirect a request, swap a tool for another program or change what runs.
+import os as _os
+if _os.path.realpath(__file__).startswith("/usr/share/snapdock/"):
+    for _k in [k for k in _os.environ if k.startswith(("SD_", "SNAPDOCK_ALARMS_", "SNAPDOCK_STORE", "SNAPDOCK_STATE", "SNAPDOCK_CATALOG")) or k in ("WHISPER_CLI", "GGML_BACKEND_PATH", "LANMOUSE_BIN", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "PYTHONHTTPSVERIFY")]:
+        del _os.environ[_k]
+
+import json, os, re, sys, time, uuid
+
+HOME = os.path.expanduser("~")
+DIR = os.path.join(os.environ.get("XDG_DATA_HOME", HOME + "/.local/share"), "snapdock", "notes")
+COLORS = ("yellow", "pink", "blue", "green", "purple")
+ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+MAX_TEXT = 100000            # one note, characters (argv limit is far above this)
+
+
+def path(nid):
+    if not nid or not ID_RE.match(nid):
+        raise SystemExit("sd-notes: bad note id")
+    return os.path.join(DIR, nid + ".json")
+
+
+def load(nid):
+    try:
+        with open(path(nid)) as f:
+            n = json.load(f)
+        n.setdefault("id", nid)
+        return n
+    except FileNotFoundError:
+        raise SystemExit("sd-notes: no note " + nid)
+    except ValueError as e:
+        raise SystemExit("sd-notes: note %s is not valid JSON (%s)" % (nid, e))
+
+
+def write(p, n):
+    # per-process temp name: two sd-notes running at once never share a half-written file
+    os.makedirs(DIR, exist_ok=True)
+    tmp = "%s.%d.tmp" % (p, os.getpid())
+    try:
+        with open(tmp, "w") as f:
+            json.dump(n, f, ensure_ascii=False)
+        os.replace(tmp, p)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def save(n):
+    n["updated"] = time.time()
+    p = path(n["id"])
+    write(p, n)
+    return n
+
+
+def listing():
+    out = []
+    if os.path.isdir(DIR):
+        for fn in os.listdir(DIR):
+            if fn.endswith(".json"):
+                try:
+                    with open(os.path.join(DIR, fn)) as f:
+                        n = json.load(f)
+                    if not isinstance(n, dict):
+                        continue
+                    n.setdefault("id", fn[:-5])
+                    out.append(n)
+                except Exception:
+                    pass
+    out.sort(key=lambda n: n.get("updated", 0), reverse=True)
+    return out
+
+
+def main(a):
+    if not a or a[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    cmd = a[0]
+    if cmd == "list":
+        print(json.dumps(listing(), ensure_ascii=False))
+    elif cmd == "get":
+        print(json.dumps(load(a[1]), ensure_ascii=False))
+    elif cmd == "new":
+        color = a[1] if len(a) > 1 and a[1] in COLORS else "yellow"
+        n = {"id": uuid.uuid4().hex[:12], "text": "", "color": color, "pinned": False, "x": 80, "y": 80, "created": time.time()}
+        print(json.dumps(save(n), ensure_ascii=False))
+    elif cmd == "text":
+        n = load(a[1])
+        n["text"] = (" ".join(a[2:]) if len(a) > 2 else "")[:MAX_TEXT]
+        print(json.dumps(save(n), ensure_ascii=False))
+    elif cmd == "color":
+        n = load(a[1])
+        n["color"] = a[2] if a[2] in COLORS else "yellow"
+        print(json.dumps(save(n), ensure_ascii=False))
+    elif cmd == "pin":
+        n = load(a[1])
+        n["pinned"] = a[2] in ("true", "1", "on", "yes")
+        if n["pinned"] and (n.get("x"), n.get("y")) == (80, 80):
+            # a fresh pin: fan it out so several new stickies don't sit exactly on top of each other
+            k = sum(1 for o in listing() if o.get("pinned") and o.get("id") != n["id"])
+            n["x"], n["y"] = 80 + 28 * (k % 10), 80 + 28 * (k % 10)
+        print(json.dumps(save(n), ensure_ascii=False))
+    elif cmd == "pos":
+        n = load(a[1])
+        n["x"], n["y"] = max(0, int(float(a[2]))), max(0, int(float(a[3])))
+        # moving a note doesn't make it "newer": keep the order of the list
+        write(path(n["id"]), n)
+        print(json.dumps(n, ensure_ascii=False))
+    elif cmd == "delete":
+        try:
+            os.unlink(path(a[1]))
+        except FileNotFoundError:
+            pass
+        print(json.dumps({"deleted": a[1]}))
+    else:
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    return 0
+
+
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except IndexError:
+        print(__doc__.strip(), file=sys.stderr)
+        sys.exit(2)

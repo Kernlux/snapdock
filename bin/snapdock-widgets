@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# SnapDock desktop widgets: runs the widgets program (its own quickshell) in the foreground; the systemd user unit keeps it alive.
+# No root, no hooks, no network of its own (the data helpers it asks are the dock's own sd-ticker / sd-weather / sd-fuel). Never touches the compositor config.
+set -u
+HERE="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+LIB="${SNAPDOCK_LIB:-$HERE}"
+case "$(readlink -f "$0")" in /usr/share/snapdock/*) LIB=/usr/share/snapdock ;; esac      # an installed copy only ever runs the installed widgets
+DIR="$LIB/widgets"; [ -d "$DIR" ] || DIR=/usr/share/snapdock/widgets
+export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-1}"
+command -v quickshell >/dev/null 2>&1 || { echo "quickshell is not installed" >&2; exit 1; }
+pgrep -f "quickshell.*-p $DIR" >/dev/null && exit 0          # a second copy would draw every widget twice
+exec quickshell -n -p "$DIR"

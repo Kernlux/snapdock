@@ -1,0 +1,376 @@
+#!/usr/bin/env python3
+"""sd-updates: the numbers behind the red bubble on the Omarchy Store icon. Read-only, unprivileged. A port of 3.5.7's sd-updates, split three ways.
+
+  sd-updates check [--force] [--group store|apps|system]   check now (a fresh cached answer is reused unless --force)
+  sd-updates status                                         print the cached answer; runs nothing, touches no network
+  sd-updates open                                           open the Omarchy Store (its Updates page when it has one)
+  sd-updates explain                                        print exactly what a check runs
+
+THE THREE GROUPS (each has its own count and its own check; the bubble shows the sum, only when it is above 0):
+  store   "Omarchy Store update": the Omarchy Store desktop app. Installed version (`pacman -Q omarchy-store-desktop`) against the latest the
+          store catalog announces (`desktop_version`), compared with `vercmp`. 0 or 1.
+  apps    "App updates": ONLY apps you already have. Every store app whose package is installed here (`pacman -Q`) and whose catalog version
+          is newer than the installed one (`vercmp`). Apps you do not have are never counted. Names are listed for the hover/submenu.
+  system  "Omarchy system updates": `omarchy-update-available` when present (Omarchy's own read-only check), else `checkupdates` limited to
+          the `omarchy*` packages; with the setting updates.include_system on, ALL pending pacman updates (`checkupdates`) count too.
+          Read-only; the dock NEVER runs the updater. The lines are shown so you can run the updater yourself.
+
+WHAT A CHECK RUNS (complete list; no sudo, no pkexec, no pacman -S/-Sy/-U/-R, no install, no terminal, no hook):
+  * one HTTPS GET of the store catalog (https://omarchystore.com/catalog.json, 15 s timeout, 20 MiB cap, TLS checked, redirects only within the
+    store host), cached 1 h in ~/.cache/snapdock/catalog.json; falls back to the Omarchy Store app's own cached copy
+  * `pacman -Q` and `pacman -Q <name>`           (read the installed-package list)
+  * `vercmp A B`                                  (compare two version strings; pure function)
+  * `omarchy-update-available`                    (Omarchy's own read-only check, if installed)
+  * `checkupdates`                                (pacman-contrib; copies the pacman database to a temp folder and syncs THAT COPY)
+Skipped (the old answer is kept): on battery power, on a metered connection. A failure leaves that group at 0 and is never shown as an error.
+Cache: ~/.local/state/snapdock/updates.json (mode 0600): {checked_at, groups:{store,apps,system}, store:{...}, apps:[...], system:[...], problem}.
+Env (tests only): SD_UPDATES_CATALOG (a local catalog file), SD_UPDATES_STATE, SD_UPDATES_PACMAN, SD_UPDATES_VERCMP, SD_UPDATES_CHECKUPDATES,
+  SD_UPDATES_OMARCHY, SD_UPDATES_POWER_DIR, SD_UPDATES_METERED, SD_UPDATES_TIMEOUT, SD_UPDATES_NOFETCH
+"""
+# --- SECURITY: test hooks are inert in an installed copy. The environment variables below exist only so the test-suite can point this tool at a fake
+# server, a fake tool or a temp folder. In the INSTALLED package (/usr/share/snapdock) they are removed before anything reads them, so nothing that can
+# set the dock's environment (a poisoned environment.d file, a user unit) can redirect a request, swap a tool for another program or change what runs.
+import os as _os
+if _os.path.realpath(__file__).startswith("/usr/share/snapdock/"):
+    for _k in [k for k in _os.environ if k.startswith(("SD_", "SNAPDOCK_ALARMS_", "SNAPDOCK_STORE", "SNAPDOCK_STATE", "SNAPDOCK_CATALOG")) or k in ("WHISPER_CLI", "GGML_BACKEND_PATH", "LANMOUSE_BIN", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "PYTHONHTTPSVERIFY")]:
+        del _os.environ[_k]
+
+import json, os, re, shutil, ssl, stat, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
+
+STATE = os.environ.get("SD_UPDATES_STATE") or os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "snapdock", "updates.json")
+CACHE_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "snapdock")
+CATALOG_CACHE = os.path.join(CACHE_DIR, "catalog.json")
+STORE_CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "omarchy-store", "catalog.json")
+SETTINGS = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "snapdock", "settings.json")
+POWER = os.environ.get("SD_UPDATES_POWER_DIR") or "/sys/class/power_supply"
+CATALOG_URL = "https://omarchystore.com/catalog.json"
+STORE_HOSTS = ("omarchystore.com", "www.omarchystore.com")
+TIMEOUT = int(os.environ.get("SD_UPDATES_TIMEOUT") or 120)
+MIN_AGE = 3 * 3600
+MAX_CATALOG = 20 << 20
+STORE_PKG = "omarchy-store-desktop"
+
+
+MAX_STATE = 1 << 20           # our own state file is a few KB
+MAX_LIST, MAX_TEXT = 200, 120
+PKG_RE = re.compile(r"[A-Za-z0-9@._+-]{1,100}")        # a pacman package name: no spaces, no slashes, never starts with '-' (checked below)
+VER_RE = re.compile(r"[A-Za-z0-9._+:~-]{1,60}")        # a pacman version string
+
+
+def out(o, code=0):
+    print(json.dumps(o)); sys.exit(code)
+
+
+def safe_read(p, limit):
+    """bytes of a regular, non-symlink file no bigger than `limit`, else None. A symlink is never opened (O_NOFOLLOW)."""
+    try:
+        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > limit: return None
+        return os.read(fd, limit + 1)[:limit]
+    finally:
+        os.close(fd)
+
+
+def parse_json(raw):
+    if raw is None: return None
+    try: return json.loads(raw.decode("utf-8", "strict"))
+    except (ValueError, RecursionError, UnicodeDecodeError, MemoryError): return None
+
+
+def txt(v, n=MAX_TEXT):
+    """Printable text, at most n characters. Anything that is not a string becomes ''. Control characters and escape codes are removed."""
+    return "".join(c for c in v if c.isprintable())[:n] if isinstance(v, str) else ""
+
+
+def whole(v, hi=100000):
+    return max(0, min(hi, v)) if isinstance(v, int) and not isinstance(v, bool) else 0
+
+
+def pkg_ok(p): return isinstance(p, str) and not p.startswith("-") and ".." not in p and PKG_RE.fullmatch(p) is not None
+def ver_ok(v): return isinstance(v, str) and VER_RE.fullmatch(v) is not None and not v.startswith("-")
+
+
+def tool(env, name):
+    p = os.environ.get(env)
+    if p: return p if os.path.isfile(p) and os.access(p, os.X_OK) else ""
+    return shutil.which(name) or ""
+
+
+def run(cmd, timeout=None):
+    """(returncode, stdout). Never raises. The argument list is passed as is: no shell."""
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout or TIMEOUT, stdin=subprocess.DEVNULL, env=dict(os.environ, LC_ALL="C"))
+        return r.returncode, r.stdout
+    except (OSError, subprocess.SubprocessError):
+        return 127, ""
+
+
+def setting(key, default):
+    d = parse_json(safe_read(SETTINGS, 1 << 20))
+    return d.get(key, default) if isinstance(d, dict) else default
+
+
+def clean_state(d):
+    """The cached answer as a fixed shape of plain values. Whatever is in the file, the dock only ever sees whole numbers and short printable text."""
+    if not isinstance(d, dict): return {}
+    g = d.get("groups") if isinstance(d.get("groups"), dict) else {}
+    groups = {k: whole(g.get(k)) for k in ("store", "apps", "system")}
+    apps = []
+    for a in (d.get("apps") if isinstance(d.get("apps"), list) else [])[:MAX_LIST]:
+        if isinstance(a, dict): apps.append({"id": txt(a.get("id"), 80), "name": txt(a.get("name")), "installed": txt(a.get("installed"), 60), "latest": txt(a.get("latest"), 60)})
+    system = [txt(l, 200) for l in (d.get("system") if isinstance(d.get("system"), list) else [])[:MAX_LIST] if isinstance(l, str)]
+    st = d.get("store") if isinstance(d.get("store"), dict) else {}
+    store = {"count": 1 if whole(st.get("count")) else 0, "installed": txt(st.get("installed"), 60), "latest": txt(st.get("latest"), 60)}
+    return {"groups": groups, "total": sum(groups.values()), "ok": d.get("ok") is True, "apps": apps, "system": system, "store": store,
+            "checked_at": whole(d.get("checked_at"), 1 << 40), "problem": txt(d.get("problem"), 200), "include_system": d.get("include_system") is True}
+
+
+def read_state():
+    return clean_state(parse_json(safe_read(STATE, MAX_STATE)))
+
+
+def private_write(dst, data):
+    """bytes -> dst: private folder (0700), O_EXCL random temp file (0600), fsync, rename over dst. A symlink at dst is replaced, never written through."""
+    folder = os.path.dirname(dst)
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    try:
+        if stat.S_ISLNK(os.lstat(folder).st_mode): raise OSError("folder is a symlink")
+        os.chmod(folder, 0o700)
+    except OSError:
+        return False
+    import tempfile
+    fd, tmp = tempfile.mkstemp(dir=folder, prefix=".upd.", suffix=".tmp")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data); f.flush(); os.fsync(f.fileno())
+        os.replace(tmp, dst)
+        return True
+    except OSError:
+        try: os.unlink(tmp)
+        except OSError: pass
+        return False
+
+
+def write_state(d):
+    private_write(STATE, json.dumps(clean_state(d) | {"cached": False}).encode())
+
+
+def on_battery():
+    try:
+        mains = False; dis = False; bat = False
+        for n in os.listdir(POWER):
+            p = os.path.join(POWER, n)
+            try: kind = open(os.path.join(p, "type")).read().strip()
+            except OSError: continue
+            if kind == "Mains":
+                try: mains = mains or open(os.path.join(p, "online")).read().strip() == "1"
+                except OSError: pass
+            elif kind == "Battery":
+                bat = True
+                try: dis = dis or open(os.path.join(p, "status")).read().strip() == "Discharging"
+                except OSError: pass
+        return bat and dis and not mains
+    except OSError:
+        return False
+
+
+def metered():
+    f = os.environ.get("SD_UPDATES_METERED")
+    if f is not None: return f == "1"
+    nm = shutil.which("nmcli")
+    if not nm: return False
+    rc, o = run([nm, "-t", "-f", "GENERAL.METERED", "dev", "show"], 5)
+    return any(l.split(":", 1)[-1].startswith("yes") for l in o.splitlines() if l.startswith("GENERAL.METERED"))
+
+
+# ---------------------------------------------------------------------------------------------- the catalog
+class NoOffSite(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        h = (urllib.parse.urlsplit(newurl).hostname or "").lower()
+        if urllib.parse.urlsplit(newurl).scheme != "https" or h not in STORE_HOSTS: return None      # a redirect may not leave the store
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def valid_catalog(d):
+    return isinstance(d, dict) and isinstance(d.get("apps"), list) and len(d["apps"]) <= 200000
+
+
+def load_catalog():
+    # (a catalog is untrusted DATA: see parse_json, valid_catalog and the type checks in check_apps / check_store)
+    """(catalog, source). Local test file > a cache younger than 1 h > the store (HTTPS) > any older cache > the Store app's own cache."""
+    f = os.environ.get("SD_UPDATES_CATALOG")
+    if f:
+        d = parse_json(safe_read(f, MAX_CATALOG))
+        return (d, "test") if valid_catalog(d) else (None, "bad test catalog")
+    try:
+        if time.time() - os.lstat(CATALOG_CACHE).st_mtime < 3600:
+            d = parse_json(safe_read(CATALOG_CACHE, MAX_CATALOG))
+            if valid_catalog(d): return d, "cache"
+    except OSError: pass
+    if not os.environ.get("SD_UPDATES_NOFETCH"):
+        try:
+            req = urllib.request.Request(CATALOG_URL, headers={"User-Agent": "SnapDock-updates"})        # fixed https URL; the opener pins redirects to the store host
+            op = urllib.request.build_opener(NoOffSite(), urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+            with op.open(req, timeout=15) as r: raw = r.read(MAX_CATALOG + 1)
+            if len(raw) <= MAX_CATALOG:
+                d = parse_json(raw)
+                if valid_catalog(d):
+                    private_write(CATALOG_CACHE, raw)
+                    return d, "store"
+        except (OSError, ValueError, urllib.error.URLError, ssl.SSLError, RecursionError, MemoryError):
+            pass
+    for p, src in ((CATALOG_CACHE, "stale cache"), (STORE_CACHE, "store app cache")):
+        d = parse_json(safe_read(p, MAX_CATALOG))
+        if valid_catalog(d): return d, src
+    return None, "offline"
+
+
+# ---------------------------------------------------------------------------------------------- the three checks
+def pacman_installed():
+    pm = tool("SD_UPDATES_PACMAN", "pacman")
+    if not pm: return None
+    rc, o = run([pm, "-Q"], 30)
+    if rc != 0: return None
+    d = {}
+    for l in o.splitlines()[:20000]:
+        p = l.split()
+        if len(p) == 2 and pkg_ok(p[0]) and ver_ok(p[1]): d[p[0]] = p[1]
+    return d
+
+
+def newer(a, b):
+    """True when version a is newer than b (pacman's vercmp)."""
+    vc = tool("SD_UPDATES_VERCMP", "vercmp")
+    if not vc or not ver_ok(a) or not ver_ok(b): return False             # only plain version strings ever reach the tool, as separate arguments
+    rc, o = run([vc, a, b], 10)
+    try: return rc == 0 and int(o.strip()) > 0
+    except ValueError: return False
+
+
+def strip_rel(v):
+    return v.rsplit("-", 1)[0] if v.count("-") >= 1 and v.rsplit("-", 1)[1].replace(".", "").isdigit() else v
+
+
+def check_store(cat, installed):
+    """The Omarchy Store desktop app: installed vs the version the catalog announces. 0 or 1."""
+    have = installed.get(STORE_PKG) if installed else None
+    latest = cat.get("desktop_version") if cat else None
+    if not have or not ver_ok(latest): return {"count": 0, "installed": txt(have, 60), "latest": ""}
+    return {"count": 1 if newer(latest, strip_rel(have)) else 0, "installed": strip_rel(have), "latest": latest}
+
+
+def check_apps(cat, installed):
+    """Only apps you already have: catalog package version newer than the installed one. Apps you do not have are never counted."""
+    res = []
+    if not cat or installed is None: return res
+    for a in cat.get("apps", []):
+        if not isinstance(a, dict): continue
+        inst = a.get("install") if isinstance(a.get("install"), dict) else {}
+        pk = a.get("package") if isinstance(a.get("package"), dict) else {}
+        latest = pk.get("version")
+        pkgs = inst.get("packages") if isinstance(inst.get("packages"), list) else []
+        if not ver_ok(latest): continue
+        for p in pkgs[:6]:
+            if not pkg_ok(p): continue
+            have = installed.get(p)
+            if have is None: continue
+            if have != latest and newer(latest, have):
+                res.append({"id": txt(a.get("id"), 80), "name": txt(a.get("name")) or txt(a.get("id"), 80) or p, "installed": have, "latest": latest})
+            break                                                                  # one match per app is enough
+        if len(res) >= MAX_LIST: break                                             # the menu never needs more; the count below is capped too
+    return res
+
+
+def check_system(include_all):
+    """Pending Omarchy (and, if asked, all) pacman updates, read-only. Returns {"lines": [...], "omarchy": n, "all": n, "ok": bool}."""
+    lines = []; ok = True
+    oua = tool("SD_UPDATES_OMARCHY", "omarchy-update-available")
+    if oua:
+        # Omarchy's own check reads $OMARCHY_PATH; when it is not set (the dock runs outside a login shell) the packaged location is used.
+        # exit 0 = updates (lines printed), exit 1 = "Omarchy is up to date", anything else = the check itself failed.
+        try:
+            r = subprocess.run([oua], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
+                               env=dict(os.environ, LC_ALL="C", OMARCHY_PATH=os.environ.get("OMARCHY_PATH") or "/usr/share/omarchy"))
+            rc, o = r.returncode, r.stdout
+        except (OSError, subprocess.SubprocessError):
+            rc, o = 127, ""
+        if rc == 0: lines += [txt(l.strip(), 200) for l in o.splitlines()[:5000] if l.strip() and "up to date" not in l and txt(l.strip(), 200)]
+        elif rc != 1: oua = ""                                                      # it failed: fall back to checkupdates below
+    cu = tool("SD_UPDATES_CHECKUPDATES", "checkupdates")
+    allp = []
+    if cu:
+        rc, o = run([cu, "--nocolor"])
+        if rc == 0 or (rc == 2 and not o.strip()): allp = [txt(l.strip(), 200) for l in o.splitlines()[:20000] if txt(l.strip(), 200)]
+        else: ok = False
+    elif not oua: ok = False
+    if not oua:
+        lines += [l for l in allp if l.split()[0].startswith("omarchy")]
+    n_omarchy = len(set(lines))
+    extra = [l for l in allp if l not in lines] if include_all else []        # everything pacman has pending, minus what Omarchy's own check already listed
+    lines = [l for l in dict.fromkeys(lines)][:MAX_LIST]
+    return {"lines": (lines + extra)[:MAX_LIST], "omarchy": min(n_omarchy, 100000), "all": min(len(allp), 100000), "ok": ok, "include_all": bool(include_all)}
+
+
+# ---------------------------------------------------------------------------------------------- orchestration
+def do_check(force, only=None):
+    st = read_state()
+    if not force and st.get("ok") and time.time() - st.get("checked_at", 0) < MIN_AGE and not only:
+        st["cached"] = True; out(st)
+    if not force and on_battery(): out(dict(st, skipped="on battery"))
+    if not force and metered(): out(dict(st, skipped="metered connection"))
+    include_all = setting("updatesIncludeSystem", False) is True
+    groups = {"store": st.get("groups", {}).get("store", 0), "apps": st.get("groups", {}).get("apps", 0), "system": st.get("groups", {}).get("system", 0)}
+    new = dict(st); problems = []
+    cat = None; installed = None
+    if only in (None, "store", "apps"):
+        cat, src = load_catalog(); installed = pacman_installed()
+        if cat is None: problems.append("store catalog unreachable")
+        if installed is None: problems.append("pacman -Q failed")
+    if only in (None, "store"):
+        if cat is not None and installed is not None:
+            s = check_store(cat, installed); new["store"] = s; groups["store"] = s["count"]
+    if only in (None, "apps"):
+        if cat is not None and installed is not None:
+            a = check_apps(cat, installed); new["apps"] = a; groups["apps"] = len(a)
+    if only in (None, "system"):
+        sy = check_system(include_all)
+        if sy["ok"]: new["system"] = sy["lines"]; groups["system"] = min(len(sy["lines"]) if not include_all else max(len(sy["lines"]), sy["all"]), 100000)
+        else: problems.append("system check failed")
+    new.update(groups=groups, total=sum(groups.values()), checked_at=int(time.time()), ok=not problems or any(groups.values()) or only is not None,
+               problem="; ".join(problems), include_system=include_all)
+    new["ok"] = len(problems) == 0
+    write_state(new); out(new)
+
+
+def open_store():
+    store = shutil.which("omarchy-store-desktop") or shutil.which("omarchy-store")
+    if not store: out({"ok": False, "error": "the Omarchy Store app is not installed"}, 1)
+    try:
+        subprocess.Popen([store], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError as e:
+        out({"ok": False, "error": "could not start the store"}, 1)
+    out({"ok": True})
+
+
+def main(a):
+    c = a[1] if len(a) > 1 else ""
+    if c == "check":
+        only = a[a.index("--group") + 1] if "--group" in a and a.index("--group") + 1 < len(a) else None
+        if only not in (None, "store", "apps", "system"): out({"ok": False, "error": "unknown group"}, 2)
+        do_check("--force" in a, only)
+    elif c == "status":
+        d = read_state()
+        g = d.get("groups") or {}
+        out(dict(d, groups={"store": int(g.get("store", 0)), "apps": int(g.get("apps", 0)), "system": int(g.get("system", 0))}, total=int(d.get("total", 0)) if d.get("ok") else 0, ok=bool(d.get("ok"))))
+    elif c == "open": open_store()
+    elif c == "explain": print(__doc__); sys.exit(0)
+    else: sys.stderr.write(__doc__); sys.exit(2)
+
+
+if __name__ == "__main__":
+    main(sys.argv)

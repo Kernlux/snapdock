@@ -1,0 +1,517 @@
+#!/usr/bin/env python3
+"""sd-voice: optional voice search for SnapDock. OFF until the user turns it on. Nothing runs in the background.
+
+  sd-voice status              JSON: which engine would be used, whether the mic button is shown, what the user must still decide
+  sd-voice choose WHAT [PROV]  remember the user's answer: local | cloud [groq|openai] | both [groq|openai] | typing | no-cloud
+  sd-voice setkey PROVIDER     read the user's OWN cloud key from STDIN; stored 0600 in ~/.config/snapdock/voice.json, never printed
+  sd-voice clearkey            forget the key and the cloud consent
+  sd-voice speedtest           time the on-device engine on a 3-second clip (real-time factor); cached per CPU
+  sd-voice fetch-model         download the tiny.en speech model (75 MB) after the user clicks "Download", verified before use
+  sd-voice listen [SECONDS]    record from the microphone until `sd-voice stop` (max 12 s), transcribe, print ONE JSON line
+  sd-voice stop                end the recording that `listen` is making (it is then transcribed)
+  sd-voice cancel              discard the recording that `listen` is making: nothing is transcribed, NOTHING IS SENT
+
+Two engines, the user decides:
+  LOCAL  whisper.cpp on this computer (private, nothing leaves it).  CLOUD  the user's own Groq/OpenAI key (audio leaves this computer).
+  * A capable computer uses LOCAL with no question asked. A weak one (no AVX2, under 4 GB RAM, or a measured real-time factor
+    above 1.0 on a 3-second clip) is OFFERED the cloud: ONE plain prompt, answered Yes / No / Typing only, remembered.
+  * Cloud is never silent and never automatic: no consent for that provider = no request, ever. Changing the provider asks again.
+    Auto-switching between engines happens only between engines the user has approved (e.g. local is slow or offline -> the
+    approved cloud one). A slow local run only OFFERS the cloud; it never switches by itself.
+  * No key ships with SnapDock. The key is the user's own, in a 0600 file, never logged, never printed, never in an error.
+  * What leaves the computer in cloud mode: one recording of at most 12 s (16 kHz mono WAV, <= 400 KB) + the model name, as a
+    multipart POST to the provider's transcription URL, over HTTPS with certificate checks. Redirects refused. One attempt:
+    no retry, so a failed request is never re-sent. 15 s timeout. Reply capped at 16 KB. Nothing else: no names, paths, settings.
+  * Offline: LOCAL if it is approved and ready, otherwise the mic button is hidden. A failed cloud call falls back to
+    "typing only" (a clear message), never a crash.
+Design (security + old hardware, local engine):
+  * whisper.cpp (`whisper-cli`, package `whisper-cpp`, MIT) is an OPTIONAL package the user installs themselves; SnapDock never
+    runs sudo, never downloads a program, never runs a hook. Only the speech MODEL (data) is fetched, over HTTPS, from a fixed URL,
+    and it is accepted only if BOTH its SHA-256 (pinned below) and SHA-1 (the value whisper.cpp publishes) match.
+  * the model is loaded only while `listen` runs (a child process that exits when done): no resident process, RAM is freed.
+  * CPU only (`-ng`). The recording is a private temp file, deleted right after transcription or sending.
+  * a failure of any step prints {"ok":false,"error":...} and exits non-zero; it can never take the dock down.
+Env (tests only): SD_VOICE_DIR, SD_VOICE_CFG, WHISPER_CLI, GGML_BACKEND_PATH, SD_VOICE_FAKE_WAV (skip the microphone),
+  SD_VOICE_FAKE_HOLD (keep "recording" until stop/cancel), SD_VOICE_FAKE_RTF, SD_VOICE_FAKE_OFFLINE, SD_VOICE_ENDPOINT (loopback only),
+  SD_VOICE_MODEL_URL, SD_HW_FAKE.
+"""
+# --- SECURITY: test hooks are inert in an installed copy. The environment variables below exist only so the test-suite can point this tool at a fake
+# server, a fake tool or a temp folder. In the INSTALLED package (/usr/share/snapdock) they are removed before anything reads them, so nothing that can
+# set the dock's environment (a poisoned environment.d file, a user unit) can redirect a request, swap a tool for another program or change what runs.
+import os as _os
+if _os.path.realpath(__file__).startswith("/usr/share/snapdock/"):
+    for _k in [k for k in _os.environ if k.startswith(("SD_", "SNAPDOCK_ALARMS_", "SNAPDOCK_STORE", "SNAPDOCK_STATE", "SNAPDOCK_CATALOG")) or k in ("WHISPER_CLI", "GGML_BACKEND_PATH", "LANMOUSE_BIN", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "PYTHONHTTPSVERIFY")]:
+        del _os.environ[_k]
+
+import hashlib, http.client, json, os, re, secrets, shutil, signal, ssl, stat, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request, wave
+
+MODEL_NAME = "ggml-tiny.en.bin"
+MODEL_URL = os.environ.get("SD_VOICE_MODEL_URL") or "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.en.bin"
+MODEL_SIZE = 77704715
+MODEL_SHA256 = "921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d75ac75289920b1f"
+MODEL_SHA1 = "c78c86eb1a8faa21b369bcd33207cc90d64ae9df"      # as published in whisper.cpp/models/README.md
+MAX_SECONDS = 12
+CLOUD_MAX_BYTES = 400 * 1024           # the largest recording ever sent (12 s of 16 kHz mono 16-bit is 384 KB)
+CLOUD_TIMEOUT, CLOUD_REPLY_MAX, TEXT_MAX = 15, 16 * 1024, 600
+PROVIDERS = {   # small, vetted list: both speak the OpenAI audio-transcription shape; the user brings their own key
+    "groq":   {"url": "https://api.groq.com/openai/v1/audio/transcriptions", "model": "whisper-large-v3-turbo", "who": "Groq"},
+    "openai": {"url": "https://api.openai.com/v1/audio/transcriptions",      "model": "whisper-1",              "who": "OpenAI"},
+}
+INSTALL_HINT = "sudo pacman -S whisper-cpp"
+
+
+def data_dir():
+    d = os.environ.get("SD_VOICE_DIR") or os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "snapdock", "voice")
+    return d
+
+
+def run_dir():
+    return os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()
+
+
+PIDFILE = lambda: os.path.join(run_dir(), "snapdock-voice.pid")
+
+
+def hw():
+    here = os.path.dirname(os.path.realpath(__file__))
+    try:
+        p = subprocess.run([sys.executable, os.path.join(here, "sd-hw"), "probe"], capture_output=True, text=True, timeout=10)
+        return json.loads(p.stdout)
+    except Exception as e:
+        return {"voice_ok": False, "voice_reasons": ["hardware check failed: %s" % e]}
+
+
+def find_cli():
+    c = os.environ.get("WHISPER_CLI") or shutil.which("whisper-cli") or ""
+    return c if c and os.path.isfile(c) and os.access(c, os.X_OK) else ""      # a path that is not an executable file is "not installed"
+
+
+def model_path():
+    return os.path.join(data_dir(), MODEL_NAME)
+
+
+def model_ok():
+    """size check only (cheap, used by status); the full hash check ran when the file was installed."""
+    try:
+        return os.path.getsize(model_path()) == MODEL_SIZE
+    except OSError:
+        return False
+
+
+def recorder():
+    """first available capture tool, as an argv that writes 16 kHz mono 16-bit WAV to a path"""
+    if shutil.which("pw-record"):
+        return lambda out: ["pw-record", "--rate", "16000", "--channels", "1", "--format", "s16", out]
+    if shutil.which("parecord"):
+        return lambda out: ["parecord", "--rate=16000", "--channels=1", "--format=s16le", "--file-format=wav", out]
+    if shutil.which("arecord"):
+        return lambda out: ["arecord", "-q", "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "wav", out]
+    return None
+
+
+# --------------------------------------------------------------------------------------------- the user's choices (0600)
+def cfg_dir():
+    return os.environ.get("SD_VOICE_CFG") or os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "snapdock")
+
+
+def cfg_path():
+    return os.path.join(cfg_dir(), "voice.json")
+
+
+def read_cfg():
+    try:
+        st = os.stat(cfg_path())
+        if st.st_mode & 0o077: os.chmod(cfg_path(), 0o600)          # tighten if someone loosened it
+        d = json.load(open(cfg_path()))
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_cfg(d):
+    os.makedirs(cfg_dir(), mode=0o700, exist_ok=True)
+    fd = os.open(cfg_path() + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f: json.dump(d, f)
+    os.replace(cfg_path() + ".tmp", cfg_path()); os.chmod(cfg_path(), 0o600)
+
+
+def online():
+    """Is there a default route? Reads /proc only: it sends nothing, so asking never leaks anything."""
+    if os.environ.get("SD_VOICE_FAKE_OFFLINE"): return False
+    try:
+        for ln in open("/proc/net/route").read().splitlines()[1:]:
+            f = ln.split()
+            if len(f) > 3 and f[1] == "00000000" and (int(f[3], 16) & 1): return True
+    except (OSError, ValueError):
+        return True            # cannot tell: let the request itself fail cleanly
+    return False
+
+
+def cpu_id():
+    try:
+        for ln in open("/proc/cpuinfo"):
+            if ln.startswith("model name"): return ln.split(":", 1)[1].strip()
+    except OSError:
+        pass
+    return "unknown"
+
+
+def measured_rtf(cfg):
+    if os.environ.get("SD_VOICE_FAKE_RTF"):
+        try: return float(os.environ["SD_VOICE_FAKE_RTF"])
+        except ValueError: return None
+    m = cfg.get("rtf")
+    return m.get("value") if isinstance(m, dict) and m.get("cpu") == cpu_id() else None
+
+
+def provider_of(cfg):
+    name = cfg.get("provider") if cfg.get("provider") in PROVIDERS else "groq"
+    return name, PROVIDERS[name]
+
+
+def cloud_prompt(who):
+    return "Your computer is too slow for private on-device voice. Send your voice to %s instead? Your audio leaves this machine." % who
+
+
+def have_recorder():
+    return recorder() is not None or bool(os.environ.get("SD_VOICE_FAKE_WAV")) or bool(os.environ.get("SD_VOICE_FAKE_HOLD"))
+
+
+def plan():
+    """Decide, from facts and the user's remembered answers only, which engine a press of the mic would use. Starts nothing."""
+    h = hw(); cfg = read_cfg()
+    weak = [r for r in (h.get("voice_reasons") or []) if "microphone" not in r]
+    mic = (h.get("audio_inputs", 0) or 0) >= 1 or bool(os.environ.get("SD_VOICE_FAKE_WAV")) or bool(os.environ.get("SD_VOICE_FAKE_HOLD"))
+    rtf = measured_rtf(cfg)
+    slow = rtf is not None and rtf > 1.0
+    local_capable = (not weak) and not slow
+    cli, rec = find_cli(), have_recorder()
+    local_ready = bool(cli) and model_ok() and rec
+    pname, prov = provider_of(cfg)
+    has_key = bool(cfg.get("key"))
+    consent = (cfg.get("consent") or {}).get("provider") == pname          # consent is per provider: a different one asks again
+    decided = bool(cfg.get("decided"))
+    engines = [e for e in (cfg.get("engines") or []) if e in ("local", "cloud")]
+    if not decided and local_capable: engines = ["local"]                  # a capable computer needs no question
+    typing = decided and not engines
+    cloud_ready = "cloud" in engines and consent and has_key and rec
+    off = not online()
+    prefer = cfg.get("prefer") if cfg.get("prefer") in ("local", "cloud") else ("local" if local_capable else "cloud")
+    order = [prefer] + [e for e in ("local", "cloud") if e != prefer]
+    usable = {"local": "local" in engines and local_ready, "cloud": cloud_ready and not off}
+    active = next((e for e in order if e in engines and usable[e]), "none")
+    ask = (not decided) and (not local_capable) and mic
+    why = ""
+    if active == "none" and not ask:
+        if typing: why = "voice is set to typing only"
+        elif "cloud" in engines and not has_key and not ("local" in engines and local_ready): why = "add a voice key or use typing"
+        elif "cloud" in engines and off and not ("local" in engines and local_ready): why = "offline: voice needs the internet, or the on-device engine"
+        elif "cloud" in engines and not consent: why = "cloud voice needs your OK first"
+        elif "local" in engines and not local_ready: why = "the on-device speech engine is not set up"
+    # the mic button: shown when a press has something sensible to do (hidden offline when only the cloud could answer)
+    shown = bool(mic and not typing and (active != "none" or ask or ("cloud" in engines and not has_key and not off)))
+    return dict(h=h, cfg=cfg, weak=weak, mic=mic, rtf=rtf, slow=slow, local_capable=local_capable, local_ready=local_ready, cli=cli,
+                provider=pname, who=prov["who"], has_key=has_key, consent=consent, decided=decided, engines=engines, typing=typing,
+                active=active, ask=ask, shown=shown, why=why, offline=off, cloud_ready=cloud_ready, prefer=prefer, usable=usable,
+                declined=bool(cfg.get("declined_cloud")))
+
+
+def status():
+    p = plan(); h = p["h"]
+    reasons = list(h.get("voice_reasons") or [])
+    if not p["cli"]: reasons.append("speech engine not installed (%s)" % INSTALL_HINT)
+    if not have_recorder(): reasons.append("no recording tool (pipewire, pulseaudio or alsa-utils)")
+    if p["slow"]: reasons.append("on-device speech took %.1f x the length of the recording on this computer" % p["rtf"])
+    prompt = cloud_prompt(p["who"]) if p["ask"] else ""
+    return {"ok": True, "hardware_ok": bool(h.get("voice_ok")) and not p["slow"], "engine": bool(p["cli"]), "model": model_ok(), "model_mb": MODEL_SIZE // 1048576,
+            # `ready` = the on-device engine can run (older callers); `mic` = show the mic button
+            "ready": p["local_ready"] and p["local_capable"], "mic": p["shown"], "active": p["active"], "needs_choice": p["ask"],
+            "prompt": prompt, "choices": ["Yes", "No", "Use typing only"] if prompt else [], "why_not": p["why"],
+            "engines": p["engines"], "decided": p["decided"], "typing_only": p["typing"], "provider": p["provider"], "who": p["who"],
+            "has_key": p["has_key"], "cloud_consent": p["consent"], "offline": p["offline"], "rtf": p["rtf"], "local_capable": p["local_capable"],
+            "leaves_computer": p["active"] == "cloud", "providers": [{"id": k, "who": v["who"]} for k, v in PROVIDERS.items()],
+            "how_to_get_a_key": "Make your own free key on the provider website, then paste it in Settings > Voice. SnapDock never ships a key.",
+            "missing": reasons + ([] if model_ok() else ["speech model not downloaded (%d MB)" % (MODEL_SIZE // 1048576)]),
+            "install_cmd": INSTALL_HINT}
+
+
+def out(o, code=0):
+    print(json.dumps(o)); sys.exit(code)
+
+
+def fail(msg, code=1):
+    sys.stderr.write("sd-voice: %s\n" % msg)
+    out({"ok": False, "error": msg}, code)
+
+
+def fetch_model():
+    d = data_dir(); os.makedirs(d, mode=0o700, exist_ok=True)
+    if model_ok():
+        out({"ok": True, "already": True})
+    tmp = tempfile.NamedTemporaryFile(dir=d, prefix=".model-", suffix=".part", delete=False)
+    try:
+        req = urllib.request.Request(MODEL_URL, headers={"User-Agent": "snapdock-voice"})
+        s256, s1, n = hashlib.sha256(), hashlib.sha1(), 0
+        with urllib.request.urlopen(req, timeout=30) as r:
+            if not r.geturl().startswith("https://"): raise RuntimeError("download left HTTPS")
+            while True:
+                b = r.read(1 << 20)
+                if not b: break
+                n += len(b)
+                if n > MODEL_SIZE + 1024: raise RuntimeError("download is larger than expected")
+                s256.update(b); s1.update(b); tmp.write(b)
+        tmp.close()
+        if n != MODEL_SIZE: raise RuntimeError("size %d, expected %d" % (n, MODEL_SIZE))
+        if s256.hexdigest() != MODEL_SHA256 or s1.hexdigest() != MODEL_SHA1:
+            raise RuntimeError("checksum mismatch: the file is NOT the expected model; it was discarded")
+        os.chmod(tmp.name, 0o600); os.replace(tmp.name, model_path())
+        out({"ok": True, "bytes": n})
+    except Exception as e:
+        try: tmp.close()
+        except Exception: pass
+        try: os.unlink(tmp.name)
+        except OSError: pass
+        fail("model download failed: %s" % e)
+
+
+# --------------------------------------------------------------------------------------------- cloud (only after the user's OK)
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k): return None          # a reply can never bounce the audio or the key elsewhere
+
+
+def wav_ok(path):
+    """The recording must be a small, plain 16 kHz mono 16-bit WAV before anything leaves the machine."""
+    try:
+        if os.path.getsize(path) > CLOUD_MAX_BYTES: return False, "the recording is too long to send"
+        with wave.open(path, "rb") as w:
+            if w.getnchannels() != 1 or w.getsampwidth() != 2 or w.getframerate() != 16000: return False, "the recording is not in the expected format"
+            if w.getnframes() / 16000.0 > MAX_SECONDS + 0.5: return False, "the recording is too long to send"
+    except (wave.Error, EOFError, OSError):
+        return False, "the recording could not be read"
+    return True, ""
+
+
+def cloud_endpoint(name):
+    ep = os.environ.get("SD_VOICE_ENDPOINT")                  # tests: a loopback server only, never a remote http URL
+    if ep:
+        u = urllib.parse.urlparse(ep)
+        if u.scheme == "http" and u.hostname in ("127.0.0.1", "localhost", "::1"): return ep      # a test server on this computer, nothing else
+        # any other override is ignored: the audio and the key can only ever go to the fixed provider URL
+    return PROVIDERS[name]["url"]
+
+
+def transcribe_cloud(wav, name, key):
+    """ONE attempt. Sends the recording + the model name, nothing else. Returns the text or raises with a safe message."""
+    ok, why = wav_ok(wav)
+    if not ok: raise RuntimeError(why)
+    url = cloud_endpoint(name)
+    boundary = "snapdock" + secrets.token_hex(12)
+    audio = open(wav, "rb").read()
+    parts = [("--%s\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n%s\r\n" % (boundary, PROVIDERS[name]["model"])).encode(),
+             ("--%s\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\njson\r\n" % boundary).encode(),
+             ("--%s\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\nen\r\n" % boundary).encode(),
+             ("--%s\r\nContent-Disposition: form-data; name=\"file\"; filename=\"voice.wav\"\r\nContent-Type: audio/wav\r\n\r\n" % boundary).encode(),
+             audio, ("\r\n--%s--\r\n" % boundary).encode()]
+    body = b"".join(parts)
+    req = urllib.request.Request(url, data=body, method="POST")
+    req.add_header("Content-Type", "multipart/form-data; boundary=" + boundary)
+    req.add_header("Authorization", "Bearer " + key)
+    req.add_header("User-Agent", "snapdock-voice")
+    handlers = [NoRedirect()]
+    if url.startswith("https://"): handlers.append(urllib.request.HTTPSHandler(context=ssl.create_default_context()))      # certificate checks ON
+    opener = urllib.request.build_opener(*handlers)
+    try:
+        with opener.open(req, timeout=CLOUD_TIMEOUT) as r:
+            raw = r.read(CLOUD_REPLY_MAX + 1)
+    except urllib.error.HTTPError as e:
+        # the message never includes the key or the response body
+        raise RuntimeError({401: "the key was refused", 403: "the key was refused", 429: "the provider is busy or the free tier is used up",
+                            413: "the recording was too big for the provider"}.get(e.code, "the provider answered with an error (%d)" % e.code))
+    except (urllib.error.URLError, OSError, http.client.HTTPException, ssl.SSLError):
+        raise RuntimeError("could not reach the provider (offline, or the connection was not secure)")
+    if len(raw) > CLOUD_REPLY_MAX: raise RuntimeError("the reply was too large and was ignored")
+    try:
+        t = json.loads(raw.decode("utf-8", "replace")).get("text", "")
+    except ValueError:
+        raise RuntimeError("the provider's reply was not understood")
+    t = "".join(c for c in str(t) if c == " " or c.isprintable())            # plain text only: no control characters
+    return " ".join(t.split())[:TEXT_MAX]
+
+
+# --------------------------------------------------------------------------------------------- recording
+def record(seconds, work):
+    """Record to work/in.wav until stop/cancel/time. Returns 'done' or 'cancel'."""
+    wav = os.path.join(work, "in.wav")
+    state = {"stop": False, "cancel": False}
+    signal.signal(signal.SIGUSR1, lambda *_: state.update(stop=True))
+    signal.signal(signal.SIGUSR2, lambda *_: state.update(cancel=True, stop=True))
+    signal.signal(signal.SIGTERM, lambda *_: state.update(cancel=True, stop=True))
+    signal.signal(signal.SIGINT, lambda *_: state.update(cancel=True, stop=True))
+    with open(PIDFILE(), "w") as f: f.write(str(os.getpid()))
+    fake, hold = os.environ.get("SD_VOICE_FAKE_WAV"), os.environ.get("SD_VOICE_FAKE_HOLD")
+    rec = None
+    try:
+        if fake and not hold:
+            shutil.copyfile(fake, wav)
+        else:
+            if fake: shutil.copyfile(fake, wav)
+            else: rec = subprocess.Popen(recorder()(wav), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            t0 = time.time()
+            while not state["stop"] and time.time() - t0 < seconds and (rec is None or rec.poll() is None): time.sleep(0.05)
+            if rec is not None and rec.poll() is None:
+                rec.send_signal(signal.SIGINT)                  # lets the recorder finish the WAV header
+                try: rec.wait(timeout=3)
+                except subprocess.TimeoutExpired: rec.kill(); rec.wait()
+    finally:
+        if rec is not None and rec.poll() is None:
+            try: rec.kill()
+            except Exception: pass
+    return "cancel" if state["cancel"] else "done"
+
+
+def transcribe_local(wav):
+    cmd = [find_cli(), "-m", model_path(), "-f", wav, "-t", str(max(1, min(4, os.cpu_count() or 1))), "-ng", "-nt", "-l", "en"]
+    t1 = time.time()
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=60, env=dict(os.environ))
+    if p.returncode != 0: raise RuntimeError("speech engine failed (code %d)" % p.returncode)
+    text = " ".join(l.strip() for l in p.stdout.splitlines() if l.strip())
+    return " ".join(w for w in text.replace("[BLANK_AUDIO]", "").split()), round(time.time() - t1, 2)
+
+
+def wav_seconds(path):
+    try:
+        with wave.open(path, "rb") as w: return w.getnframes() / float(w.getframerate())
+    except Exception:
+        return 0.0
+
+
+def listen(seconds):
+    p = plan()
+    if p["typing"]: fail("voice is set to typing only (change it in Settings)")
+    if p["ask"]: out({"ok": False, "needs_choice": True, "error": "choose how voice should work first", "prompt": cloud_prompt(p["who"])}, 3)
+    if p["active"] == "none": fail("voice is not ready: " + (p["why"] or "; ".join(status()["missing"])), 4)
+    seconds = max(1, min(MAX_SECONDS, seconds))
+    work = tempfile.mkdtemp(prefix="sdvoice-"); os.chmod(work, 0o700)
+    try:
+        if record(seconds, work) == "cancel":
+            out({"ok": False, "cancelled": True, "error": "cancelled: nothing was kept and nothing was sent"}, 5)
+        wav = os.path.join(work, "in.wav")
+        if not os.path.exists(wav) or os.path.getsize(wav) < 4000: fail("nothing was recorded (is the microphone muted?)")
+        engine, cfg = p["active"], p["cfg"]
+        slow_note = ""
+        if engine == "local":
+            try:
+                text, took = transcribe_local(wav)
+            except subprocess.TimeoutExpired:
+                fail("speech engine took too long and was stopped")
+            except RuntimeError as e:
+                fail(str(e))
+            dur = wav_seconds(wav)
+            if dur >= 2.0:                                         # remember how fast THIS computer is, so the next press knows
+                rtf = round(took / dur, 2)
+                c2 = read_cfg(); c2["rtf"] = {"cpu": cpu_id(), "value": rtf}; write_cfg(c2)
+                if rtf > 1.0 and "cloud" not in p["engines"] and not os.environ.get("SD_VOICE_NO_OFFER"):
+                    slow_note = "On-device voice is slow on this computer. You can switch to cloud voice in Settings (your audio would leave this computer)."
+            out(dict({"ok": True, "text": text, "seconds": took, "engine": "local"}, **({"offer_cloud": slow_note} if slow_note else {})))
+        else:
+            # cloud: consent for THIS provider + the user's own key are both required (plan() already checked); one attempt only
+            try:
+                text = transcribe_cloud(wav, p["provider"], cfg.get("key", ""))
+            except RuntimeError as e:
+                out({"ok": False, "engine": "cloud", "error": str(e) + ". Use typing instead.", "typing_only": True}, 6)
+            out({"ok": True, "text": text, "engine": "cloud", "who": p["who"]})
+    finally:
+        shutil.rmtree(work, ignore_errors=True)                # the recording never outlives this call (sent or not)
+        try: os.unlink(PIDFILE())
+        except OSError: pass
+
+
+def signal_listener(sig):
+    try:
+        pid = int(open(PIDFILE()).read().strip())
+        os.kill(pid, sig)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def speedtest():
+    """3-second clip through the on-device engine, once. The result is cached per CPU model so it is not repeated."""
+    cfg = read_cfg()
+    if not find_cli() or not model_ok(): out({"ok": False, "error": "the on-device engine is not set up, so it cannot be timed"}, 2)
+    work = tempfile.mkdtemp(prefix="sdvoice-"); os.chmod(work, 0o700)
+    try:
+        wav = os.path.join(work, "t.wav")
+        src = os.environ.get("SD_VOICE_FAKE_WAV")
+        if src:
+            shutil.copyfile(src, wav)
+        else:
+            with wave.open(wav, "wb") as w:                        # 3 s of near-silence: enough to load the model and run the decoder
+                w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000); w.writeframes(b"\x00\x00" * 16000 * 3)
+        t, took = transcribe_local(wav)
+        dur = max(0.5, wav_seconds(wav)); rtf = round(took / dur, 2)
+        cfg["rtf"] = {"cpu": cpu_id(), "value": rtf}; write_cfg(cfg)
+        out({"ok": True, "rtf": rtf, "seconds": took, "slow": rtf > 1.0})
+    except subprocess.TimeoutExpired:
+        cfg["rtf"] = {"cpu": cpu_id(), "value": 9.9}; write_cfg(cfg)
+        out({"ok": True, "rtf": 9.9, "slow": True})
+    except RuntimeError as e:
+        fail(str(e))
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def choose(what, prov):
+    cfg = read_cfg()
+    if prov:
+        if prov not in PROVIDERS: out({"ok": False, "error": "unknown provider"}, 2)
+        if cfg.get("provider") != prov: cfg.pop("consent", None)       # a different provider needs a fresh OK
+        cfg["provider"] = prov
+    pname = cfg.get("provider") if cfg.get("provider") in PROVIDERS else "groq"
+    if what == "local": cfg.update(decided=True, engines=["local"], prefer="local")
+    elif what == "typing": cfg.update(decided=True, engines=[])
+    elif what == "no-cloud": cfg.update(decided=True, declined_cloud=True, engines=[e for e in (cfg.get("engines") or []) if e == "local"] or ["local"])
+    elif what in ("cloud", "both"):
+        cfg.update(decided=True, engines=(["local", "cloud"] if what == "both" else ["cloud"]), consent={"provider": pname, "at": int(time.time())},
+                   prefer=("local" if what == "both" else "cloud")); cfg.pop("declined_cloud", None)
+    else:
+        out({"ok": False, "error": "choose one of: local, cloud, both, typing, no-cloud"}, 2)
+    write_cfg(cfg); out({"ok": True, "status": status()})
+
+
+def setkey(prov):
+    if prov not in PROVIDERS: out({"ok": False, "error": "unknown provider"}, 2)
+    key = sys.stdin.readline().strip()
+    if not (8 <= len(key) <= 300 and re.fullmatch(r"[A-Za-z0-9_\-.]+", key)): out({"ok": False, "error": "that does not look like a key"}, 2)
+    cfg = read_cfg()
+    if cfg.get("provider") != prov: cfg.pop("consent", None)
+    cfg["provider"] = prov; cfg["key"] = key
+    write_cfg(cfg); out({"ok": True, "saved": True, "provider": prov})
+
+
+def clearkey():
+    cfg = read_cfg(); cfg.pop("key", None); cfg.pop("consent", None)
+    cfg["engines"] = [e for e in (cfg.get("engines") or []) if e != "cloud"]
+    write_cfg(cfg); out({"ok": True})
+
+
+def main(a):
+    c = a[1] if len(a) > 1 else ""
+    if c == "status": out(status())
+    elif c == "fetch-model": fetch_model()
+    elif c == "listen":
+        try: s = float(a[2]) if len(a) > 2 else MAX_SECONDS
+        except ValueError: s = MAX_SECONDS
+        listen(s)
+    elif c == "stop": out({"ok": True, "idle": not signal_listener(signal.SIGUSR1)})
+    elif c == "cancel": out({"ok": True, "idle": not signal_listener(signal.SIGUSR2)})
+    elif c == "speedtest": speedtest()
+    elif c == "choose": choose(a[2] if len(a) > 2 else "", a[3] if len(a) > 3 else "")
+    elif c == "setkey": setkey(a[2] if len(a) > 2 else "")
+    elif c == "clearkey": clearkey()
+    else:
+        sys.stderr.write(__doc__); sys.exit(2)
+
+
+if __name__ == "__main__":
+    main(sys.argv)

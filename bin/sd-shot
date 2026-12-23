@@ -1,0 +1,522 @@
+#!/usr/bin/env python3
+"""sd-shot - SnapDock 4.0 screenshot + screen-recording backend (ported from 3.5.7).
+
+  sd-shot shot area   [--geom "X,Y WxH"]            region (global logical px); no --geom = slurp
+  sd-shot shot window [--addr ADDR | --geom G]      one window; no arg = slurp over the window boxes
+  sd-shot shot full   [--monitor NAME]              whole screen (default: the one under the pointer)
+  sd-shot shot timer  [--monitor NAME] [--seconds N]  same, after a 3 s countdown
+  sd-shot record start full|area [--audio] [--mic] [--monitor NAME] [--geom G]
+  sd-shot record stop
+  sd-shot record status                             {"recording": bool}
+  sd-shot pickdata                                  screens + windows + pointer, for the QML picker
+  sd-shot where | windows                           the same two lists on their own
+
+Screenshots: PNG in Pictures (OMARCHY_SCREENSHOT_DIR > XDG_PICTURES_DIR > user-dirs.dirs > ~/Pictures),
+copied to the clipboard, Omarchy notification. Videos: MP4 in Videos (OMARCHY_SCREENRECORD_DIR > ...).
+Recording uses gpu-screen-recorder directly (so the picker can be SnapDock's own, on every monitor) and
+Omarchy's own `omarchy-capture-screenrecording --stop-recording` to stop (it trims, normalises the audio,
+and shows the "saved" toast); without it, SIGINT to the recorder.
+
+stdout: one JSON object. stderr: every problem (also appended to $XDG_STATE_HOME/snapdock/sd-shot.log).
+Argument-list subprocess calls only; no shell is ever started.
+
+Test seams (env): SD_SHOT_FAKE_MONITORS / SD_SHOT_FAKE_CLIENTS = path of a hyprctl-style JSON file;
+SD_SHOT_REC_POINTER = where the "current recording" pointer for Omarchy's stop path is written.
+"""
+# --- SECURITY: test hooks are inert in an installed copy. The environment variables below exist only so the test-suite can point this tool at a fake
+# server, a fake tool or a temp folder. In the INSTALLED package (/usr/share/snapdock) they are removed before anything reads them, so nothing that can
+# set the dock's environment (a poisoned environment.d file, a user unit) can redirect a request, swap a tool for another program or change what runs.
+import os as _os
+if _os.path.realpath(__file__).startswith("/usr/share/snapdock/"):
+    for _k in [k for k in _os.environ if k.startswith(("SD_", "SNAPDOCK_ALARMS_", "SNAPDOCK_STORE", "SNAPDOCK_STATE", "SNAPDOCK_CATALOG")) or k in ("WHISPER_CLI", "GGML_BACKEND_PATH", "LANMOUSE_BIN", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "PYTHONHTTPSVERIFY")]:
+        del _os.environ[_k]
+
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from datetime import datetime
+
+HOME = os.path.expanduser("~")
+STATE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state"), "snapdock")
+LOGFILE = os.path.join(STATE, "sd-shot.log")
+RECSTATE = os.path.join(STATE, "sd-shot-recording.json")
+OMARCHY_REC_FILE = os.environ.get("SD_SHOT_REC_POINTER", "/tmp/omarchy-screenrecord-filename")   # what omarchy's stop path reads
+
+
+class Fail(Exception):
+    pass
+
+
+def log(msg):
+    line = "sd-shot: " + msg
+    print(line, file=sys.stderr)
+    try:
+        os.makedirs(STATE, exist_ok=True)
+        with open(LOGFILE, "a") as f:
+            f.write(datetime.now().strftime("%F %T ") + msg + "\n")
+    except OSError:
+        pass
+
+
+def logfh():
+    os.makedirs(STATE, exist_ok=True)
+    return open(LOGFILE, "a")
+
+
+def need(tool):
+    if shutil.which(tool) is None:
+        raise Fail(tool + " is missing")
+
+
+def run(args, timeout=30, check=True):
+    """Argument-list subprocess; stderr is logged, never swallowed."""
+    try:
+        p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise Fail("%s timed out after %ss" % (args[0], timeout))
+    except OSError as e:
+        raise Fail("%s: %s" % (args[0], e))
+    if p.stderr.strip():
+        log("%s stderr: %s" % (args[0], p.stderr.strip()[:500]))
+    if check and p.returncode != 0:
+        raise Fail("%s failed (exit %d)" % (args[0], p.returncode))
+    return p
+
+
+def detached(args):
+    """Fire-and-forget (notifications, indicators); stderr goes to the log file, not a pipe."""
+    try:
+        with logfh() as lf:
+            subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=lf, timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log("%s: %s" % (args[0], e))
+
+
+# ----------------------------------------------------------------------------- Hyprland geometry
+def hypr_json(what):
+    fake = os.environ.get("SD_SHOT_FAKE_" + what.upper())
+    if fake:
+        with open(fake) as f:
+            return json.load(f)
+    need("hyprctl")
+    p = run(["hyprctl", what, "-j"], timeout=10)
+    try:
+        return json.loads(p.stdout)
+    except ValueError as e:
+        raise Fail("hyprctl %s: bad JSON (%s)" % (what, e))
+
+
+def screens():
+    """Every enabled screen with its GLOBAL logical box (rotation and scale aware)."""
+    out = []
+    for m in hypr_json("monitors"):
+        if m.get("disabled"):
+            continue
+        w, h = m["width"], m["height"]
+        if int(m.get("transform", 0)) in (1, 3, 5, 7):     # rotated: the box on the glass
+            w, h = h, w
+        sc = float(m.get("scale", 1.0) or 1.0)
+        out.append({
+            "name": m["name"], "x": int(m["x"]), "y": int(m["y"]),
+            "width": int(round(w / sc)), "height": int(round(h / sc)),
+            "scale": sc, "transform": int(m.get("transform", 0)),
+            "focused": bool(m.get("focused")), "dpms": bool(m.get("dpmsStatus", True)),
+            "workspace": (m.get("activeWorkspace") or {}).get("id"),
+            "special": (m.get("specialWorkspace") or {}).get("id") or 0,
+            "id": m.get("id"),
+        })
+    return out
+
+
+def windows():
+    """Windows visible right now, each with its monitor and GLOBAL box (smallest first)."""
+    scr = screens()
+    by_id = {s["id"]: s for s in scr}
+    out = []
+    for c in hypr_json("clients"):
+        if not c.get("mapped", True) or c.get("hidden"):
+            continue
+        s = by_id.get(c.get("monitor"))
+        if not s:
+            continue
+        ws = (c.get("workspace") or {}).get("id")
+        if ws not in (s["workspace"], s["special"]):          # not on the workspace the monitor shows
+            continue
+        w, h = c["size"]
+        if w < 2 or h < 2:
+            continue
+        out.append({"address": c["address"], "class": c.get("class", ""), "title": c.get("title", ""),
+                    "monitor": s["name"], "x": int(c["at"][0]), "y": int(c["at"][1]), "w": int(w), "h": int(h),
+                    "floating": bool(c.get("floating"))})
+    out.sort(key=lambda w: w["w"] * w["h"])
+    return out
+
+
+def pointer():
+    try:
+        p = run(["hyprctl", "cursorpos", "-j"], timeout=5)
+        j = json.loads(p.stdout)
+        return float(j["x"]), float(j["y"])
+    except (Fail, ValueError, KeyError, TypeError):
+        return None
+
+
+def monitor_at(x, y):
+    for s in screens():
+        if s["x"] <= x < s["x"] + s["width"] and s["y"] <= y < s["y"] + s["height"]:
+            return s["name"]
+    return None
+
+
+def default_monitor(name=None):
+    scr = screens()
+    if not scr:
+        raise Fail("no screen found")
+    if name:
+        if any(s["name"] == name for s in scr):
+            return name
+        raise Fail("no screen named " + name)
+    pt = pointer()
+    if pt:
+        n = monitor_at(*pt)
+        if n:
+            return n
+    for s in scr:
+        if s["focused"]:
+            return s["name"]
+    return scr[0]["name"]
+
+
+GEOM_RE = re.compile(r"^\s*(-?\d+),(-?\d+)\s+(\d+)x(\d+)\s*$")
+
+
+def parse_geom(g):
+    m = GEOM_RE.match(g or "")
+    if not m:
+        raise Fail('bad geometry %r (want "X,Y WxH")' % g)
+    x, y, w, h = (int(v) for v in m.groups())
+    if w < 2 or h < 2:
+        raise Fail("geometry is empty: " + g)
+    return x, y, w, h
+
+
+# ----------------------------------------------------------------------------- folders + names
+def user_dir(key, env_over, fallback):
+    for k in env_over:
+        if os.environ.get(k):
+            return os.environ[k]
+    f = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "user-dirs.dirs")
+    try:
+        with open(f) as fh:
+            for line in fh:
+                m = re.match(r'^\s*%s="?([^"\n]*)"?\s*$' % key, line)
+                if m:
+                    return m.group(1).replace("$HOME", HOME)
+    except OSError:
+        pass
+    return os.path.join(HOME, fallback)
+
+
+def out_dir(kind):
+    if kind == "pictures":
+        d = user_dir("XDG_PICTURES_DIR", ["OMARCHY_SCREENSHOT_DIR", "XDG_PICTURES_DIR"], "Pictures")
+    else:
+        d = user_dir("XDG_VIDEOS_DIR", ["OMARCHY_SCREENRECORD_DIR", "XDG_VIDEOS_DIR"], "Videos")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def new_file(kind, prefix, ext):
+    base = os.path.join(out_dir(kind), "%s-%s" % (prefix, datetime.now().strftime("%Y-%m-%d_%H-%M-%S")))
+    f, n = base + "." + ext, 1
+    while os.path.exists(f):
+        n += 1
+        f = "%s-%d.%s" % (base, n, ext)
+    return f
+
+
+# ----------------------------------------------------------------------------- screenshots
+def announce(path):
+    """Clipboard + notification for a file we saved ourselves (both best-effort, both logged)."""
+    if shutil.which("wl-copy"):
+        try:
+            with open(path, "rb") as src, logfh() as lf:
+                subprocess.run(["wl-copy", "--type", "image/png"], stdin=src, stdout=subprocess.DEVNULL,
+                               stderr=lf, timeout=10)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            log("wl-copy: %s" % e)
+    if shutil.which("omarchy-notification-send"):
+        detached(["omarchy-notification-send", "Screenshot saved to clipboard and file",
+                  "Edit with Super + Alt + , (or click this)", "--image", path, "--exec", "tensaku-edit", path])
+    elif shutil.which("notify-send"):
+        detached(["notify-send", "SnapDock", path])
+
+
+def wake_screens():
+    """A monitor in power-saving sleep (DPMS off) delivers no frames, so grim would wait forever. The user just asked for
+    a capture, so the screen is awake in practice; this only matters when it was asked by timer/keybind while idle.
+    `dpms on` is the same thing a key press does. Best effort, bounded, never raises."""
+    if shutil.which("hyprctl"):
+        for cmd in (["hyprctl", "dispatch", "hl.dsp.dpms({ action = \"on\" })"], ["hyprctl", "dispatch", "dpms", "on"]):
+            try:
+                subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+        time.sleep(0.4)
+
+
+def grim(args, path):
+    need("grim")
+    wake_screens()
+    # bounded: if grim still gets no frame it fails with a clear message instead of hanging the dock's helper
+    run(["grim"] + args + [path], timeout=12)
+    if not os.path.isfile(path) or os.path.getsize(path) == 0:
+        raise Fail("grim produced an empty file")
+    announce(path)
+    return {"ok": True, "file": path}
+
+
+def slurp(lines=None):
+    need("slurp")
+    try:
+        p = subprocess.run(["slurp", "-f", "%x,%y %wx%h"], input=lines, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, text=True, timeout=300)
+    except subprocess.TimeoutExpired:
+        raise Fail("slurp timed out")
+    if p.returncode != 0 or not p.stdout.strip():
+        return None                                           # cancelled on purpose
+    return p.stdout.strip()
+
+
+def cmd_shot(argv):
+    if not argv:
+        raise Fail("usage: sd-shot shot area|window|full|timer")
+    mode, rest = argv[0], argv[1:]
+    opts = flags(rest, {"--geom": 1, "--addr": 1, "--monitor": 1, "--seconds": 1})
+    if mode == "area":
+        g = opts.get("--geom") or slurp()
+        if not g:
+            return {"ok": True, "cancelled": True}
+        x, y, w, h = parse_geom(g)
+        return grim(["-g", "%d,%d %dx%d" % (x, y, w, h)], new_file("pictures", "screenshot", "png"))
+    if mode == "window":
+        g = opts.get("--geom")
+        if not g and opts.get("--addr"):
+            a = opts["--addr"].lower()
+            hit = [w for w in windows() if w["address"].lower() == a]
+            if not hit:
+                raise Fail("no window " + opts["--addr"])
+            w = hit[0]
+            g = "%d,%d %dx%d" % (w["x"], w["y"], w["w"], w["h"])
+        if not g:
+            g = slurp("".join("%d,%d %dx%d\n" % (w["x"], w["y"], w["w"], w["h"]) for w in windows()))
+        if not g:
+            return {"ok": True, "cancelled": True}
+        x, y, w, h = parse_geom(g)
+        return grim(["-g", "%d,%d %dx%d" % (x, y, w, h)], new_file("pictures", "screenshot", "png"))
+    if mode in ("full", "timer"):
+        if mode == "timer":
+            secs = int(opts.get("--seconds", "3"))
+            for n in range(secs, 0, -1):
+                if shutil.which("notify-send"):
+                    detached(["notify-send", "-t", "900", "-h", "string:x-canonical-private-synchronous:snapdock-shot",
+                              "\U0001F4F8  %d" % n])
+                time.sleep(1)
+        mon = default_monitor(opts.get("--monitor"))      # chosen AFTER the countdown: the pointer may have moved
+        return grim(["-o", mon], new_file("pictures", "screenshot", "png"))
+    raise Fail("unknown shot mode " + mode)
+
+
+# ----------------------------------------------------------------------------- recording
+def recorder_pids():
+    p = subprocess.run(["pgrep", "-f", "^gpu-screen-recorder"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    return [int(x) for x in p.stdout.split()] if p.returncode == 0 else []
+
+
+def recording():
+    return len(recorder_pids()) > 0
+
+
+def read_recstate():
+    try:
+        with open(RECSTATE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def default_resolution():
+    """Same rule as Omarchy: cap anything above 4K at 3840x2160, otherwise native."""
+    for s in screens():
+        if s["focused"]:
+            m = [x for x in hypr_json("monitors") if x["name"] == s["name"]][0]
+            if m["width"] > 3840 or m["height"] > 2160:
+                return "3840x2160"
+    return "0x0"
+
+
+def cmd_record(argv):
+    if not argv:
+        raise Fail("usage: sd-shot record start|stop|status")
+    verb, rest = argv[0], argv[1:]
+    if verb == "status":
+        return {"recording": recording()}
+    if verb == "stop":
+        return record_stop()
+    if verb == "start":
+        return record_start(rest)
+    raise Fail("unknown record verb " + verb)
+
+
+def record_start(rest):
+    if not rest or rest[0] not in ("full", "area"):
+        raise Fail("usage: sd-shot record start full|area [--audio] [--mic] [--monitor NAME] [--geom G]")
+    what, rest = rest[0], rest[1:]
+    opts = flags(rest, {"--audio": 0, "--mic": 0, "--monitor": 1, "--geom": 1})
+    if recording():
+        raise Fail("already recording")
+    need("gpu-screen-recorder")
+    if what == "area" and not opts.get("--geom"):
+        # command line use: let slurp pick (works across all screens)
+        g = slurp()
+        if not g:
+            return {"ok": True, "cancelled": True}
+        opts["--geom"] = g
+    if what == "full":
+        mon = default_monitor(opts.get("--monitor"))
+        target, extra = mon, ["-s", default_resolution()]
+    else:
+        x, y, w, h = parse_geom(opts["--geom"])
+        whole = [s for s in screens() if (s["x"], s["y"], s["width"], s["height"]) == (x, y, w, h)]
+        if whole:                                           # the box IS one screen: native-res monitor capture
+            target, extra = whole[0]["name"], ["-s", default_resolution()]
+        else:
+            w -= w % 2
+            h -= h % 2                                      # encoders want even sizes
+            target, extra = "%dx%d+%d+%d" % (w, h, x, y), []
+    dev = []
+    if "--audio" in opts:
+        dev.append("default_output")
+    if "--mic" in opts:
+        dev.append("default_input")
+    audio = ["-a", "|".join(dev), "-ac", "aac"] if dev else []   # one merged track, like Omarchy
+    out = new_file("videos", "screenrecording", "mp4")
+    cmd = (["gpu-screen-recorder", "-w", target] + extra +
+           ["-k", "auto", "-f", "60", "-fm", "cfr", "-fallback-cpu-encoding", "yes", "-o", out] + audio)
+    os.makedirs(STATE, exist_ok=True)
+    errlog = open(os.path.join(STATE, "sd-shot-recorder.log"), "a")
+    errlog.write("===== %s %s =====\n" % (datetime.now().strftime("%F %T"), " ".join(cmd[1:])))
+    errlog.flush()
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=errlog, stderr=errlog, start_new_session=True)
+    deadline = time.time() + 8
+    while proc.poll() is None and not os.path.exists(out) and time.time() < deadline:
+        time.sleep(0.2)
+    if proc.poll() is not None or not os.path.exists(out):
+        code = proc.poll()
+        if code is None:
+            proc.send_signal(signal.SIGINT)
+        log("recorder did not start (exit %s); see %s" % (code, errlog.name))
+        raise Fail("gpu-screen-recorder did not start (exit %s)" % code)
+    with open(RECSTATE, "w") as f:
+        json.dump({"file": out, "pid": proc.pid, "target": target}, f)
+    try:
+        with open(OMARCHY_REC_FILE, "w") as f:                # so Omarchy's own stop path finds the file
+            f.write(out + "\n")
+    except OSError as e:
+        log("could not write %s: %s" % (OMARCHY_REC_FILE, e))
+    if shutil.which("omarchy-shell"):
+        detached(["omarchy-shell", "-q", "omarchy.indicators", "refresh"])
+    if shutil.which("notify-send"):
+        detached(["notify-send", "-t", "4000", "Recording started", "Click the red dot on the dock to stop"])
+    return {"ok": True, "recording": True, "file": out, "target": target}
+
+
+def record_stop():
+    st = read_recstate()
+    if not recording():
+        return {"ok": True, "recording": False, "file": None, "note": "was not recording"}
+    if shutil.which("omarchy-capture-screenrecording"):
+        # SIGINT + wait + trim + loudnorm + preview + "saved" toast, all Omarchy's own
+        run(["omarchy-capture-screenrecording", "--stop-recording"], timeout=120, check=False)
+    else:
+        for pid in recorder_pids():
+            try:
+                os.kill(pid, signal.SIGINT)                  # SIGINT is what makes the MP4 finish properly
+            except OSError as e:
+                log("kill %d: %s" % (pid, e))
+        for _ in range(100):
+            if not recording():
+                break
+            time.sleep(0.1)
+    if recording():
+        for pid in recorder_pids():
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        raise Fail("recorder had to be force-killed; the video may be damaged")
+    f = st.get("file")
+    try:
+        os.remove(RECSTATE)
+    except OSError:
+        pass
+    return {"ok": True, "recording": False, "file": f, "bytes": os.path.getsize(f) if f and os.path.exists(f) else 0}
+
+
+# ----------------------------------------------------------------------------- argument helper
+def flags(argv, spec):
+    """spec: {"--flag": n_values}. Returns {flag: value-or-True}. Unknown flags are an error."""
+    out, i = {}, 0
+    while i < len(argv):
+        a = argv[i]
+        if a not in spec:
+            raise Fail("unknown option " + a)
+        n = spec[a]
+        if n == 0:
+            out[a] = True
+            i += 1
+        else:
+            if i + 1 >= len(argv):
+                raise Fail(a + " needs a value")
+            out[a] = argv[i + 1]
+            i += 2
+    return out
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__)
+        return 0 if argv else 2
+    verb, rest = argv[0], argv[1:]
+    try:
+        if verb == "shot":
+            res = cmd_shot(rest)
+        elif verb == "record":
+            res = cmd_record(rest)
+        elif verb == "where":
+            res = screens()
+        elif verb == "windows":
+            res = windows()
+        elif verb == "pickdata":
+            pt = pointer()
+            res = {"screens": screens(), "windows": windows(),
+                   "cursor": {"x": pt[0], "y": pt[1], "monitor": monitor_at(*pt)} if pt else None}
+        else:
+            raise Fail("unknown verb " + verb)
+    except Fail as e:
+        log(str(e))
+        return 1
+    except Exception as e:                                    # never a bare traceback in the dock's log
+        log("internal error: %r" % (e,))
+        return 1
+    print(json.dumps(res))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

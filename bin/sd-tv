@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+"""sd-tv - SnapDock Live TV data (Python standard library only).
+
+  sd-tv refresh [--force]   download the channel list (tv.json) and programme guide
+                            (tv-guide.json) published by the Omarchy Store, if the cached copy
+                            is missing or older than one hour (--force: always). JSON on stdout.
+  sd-tv data                everything the TV card needs, as one JSON object (reads the cache and
+                            settings.json only - never touches the network).
+  sd-tv status              the same, without the channel / guide arrays (counts and ages only).
+
+Where it fetches from (and nowhere else):  $SNAPDOCK_STORE/tv.json and $SNAPDOCK_STORE/tv-guide.json,
+default store https://omarchystore.com - exactly the two files SnapDock 3.5.7's `tv-refresh` used.
+HTTPS only (plain http only for 127.0.0.1/localhost, for tests); a redirect to a different host
+is refused. 8 s timeout per request. A download is validated before it replaces the cache, the
+swap is atomic (temp file + fsync + rename) under a lock, and a failed refresh keeps the old cache.
+Cache: $XDG_CACHE_HOME/snapdock (default ~/.cache/snapdock) - the same files 3.5.7 used.
+Errors go to stderr with a non-zero exit; nothing is swallowed.
+
+settings.json keys READ here (written by the card through sd-settings): tv_favorites (list of
+channel ids), tv_last (channel id).
+"""
+# --- SECURITY: test hooks are inert in an installed copy. The environment variables below exist only so the test-suite can point this tool at a fake
+# server, a fake tool or a temp folder. In the INSTALLED package (/usr/share/snapdock) they are removed before anything reads them, so nothing that can
+# set the dock's environment (a poisoned environment.d file, a user unit) can redirect a request, swap a tool for another program or change what runs.
+import os as _os
+if _os.path.realpath(__file__).startswith("/usr/share/snapdock/"):
+    for _k in [k for k in _os.environ if k.startswith(("SD_", "SNAPDOCK_ALARMS_", "SNAPDOCK_STORE", "SNAPDOCK_STATE", "SNAPDOCK_CATALOG")) or k in ("WHISPER_CLI", "GGML_BACKEND_PATH", "LANMOUSE_BIN", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "PYTHONHTTPSVERIFY")]:
+        del _os.environ[_k]
+
+import fcntl, json, os, sys, tempfile, time, urllib.error, urllib.parse, urllib.request
+
+STORE = (os.environ.get("SNAPDOCK_STORE") or "https://omarchystore.com").rstrip("/")
+MAX_AGE = 3600
+TIMEOUT = 8
+MAX_BYTES = 32 * 1024 * 1024
+LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+
+def err(msg):
+    print("sd-tv: " + msg, file=sys.stderr)
+
+
+def cache_dir():
+    base = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+    return os.path.join(base, "snapdock")
+
+
+def cfg_path():
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.join(base, "snapdock", "settings.json")
+
+
+# ------------------------------------------------------------------ validation
+def check_tv(d):
+    if not isinstance(d, dict) or not isinstance(d.get("channels"), list) or not d["channels"]:
+        raise ValueError("no channels list")
+    for c in d["channels"][:50]:
+        if not isinstance(c, dict) or not isinstance(c.get("id"), str) or not isinstance(c.get("name"), str) \
+                or not isinstance(c.get("url"), str):
+            raise ValueError("channel entry without id/name/url")
+    if "groups" in d and not isinstance(d["groups"], list):
+        raise ValueError("groups is not a list")
+    return {"channels": len(d["channels"]), "groups": len(d.get("groups") or [])}
+
+
+def check_guide(d):
+    if not isinstance(d, dict) or not isinstance(d.get("guide"), dict):
+        raise ValueError("no guide object")
+    return {"guide_channels": len(d["guide"])}
+
+
+FILES = {"tv": ("tv.json", check_tv), "guide": ("tv-guide.json", check_guide)}
+
+
+# ------------------------------------------------------------------ download
+class SameHostRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        a, b = urllib.parse.urlparse(req.full_url), urllib.parse.urlparse(newurl)
+        if (a.hostname or "") != (b.hostname or "") or (b.scheme != "https" and b.hostname not in LOCAL_HOSTS):
+            raise urllib.error.URLError("refusing redirect to %s" % newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def fetch(url):
+    u = urllib.parse.urlparse(url)
+    if u.scheme != "https" and not (u.scheme == "http" and u.hostname in LOCAL_HOSTS):
+        raise ValueError("refusing non-https store url " + url)
+    op = urllib.request.build_opener(SameHostRedirect)
+    req = urllib.request.Request(url, headers={"User-Agent": "SnapDock-sd-tv/4.0", "Accept": "application/json"})
+    with op.open(req, timeout=TIMEOUT) as r:
+        raw = r.read(MAX_BYTES + 1)
+    if len(raw) > MAX_BYTES:
+        raise ValueError("response too large")
+    return raw
+
+
+def atomic_write(path, raw):
+    d = os.path.dirname(path)
+    fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + ".", suffix=".tmp", dir=d)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw); f.flush(); os.fsync(f.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        try: os.unlink(tmp)
+        except OSError: pass
+        raise
+
+
+def age_of(path):
+    try:
+        return int(time.time() - os.stat(path).st_mtime)
+    except OSError:
+        return None
+
+
+def refresh(force):
+    d = cache_dir()
+    os.makedirs(d, exist_ok=True)
+    out, bad = {}, 0
+    with open(os.path.join(d, "tv.lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        for key, (name, check) in FILES.items():
+            path = os.path.join(d, name)
+            age = age_of(path)
+            if not force and age is not None and age <= MAX_AGE and os.path.getsize(path) > 0:
+                out[key] = {"status": "fresh", "age": age}
+                continue
+            url = STORE + "/" + name
+            try:
+                raw = fetch(url)
+                info = check(json.loads(raw))
+                atomic_write(path, raw)
+                out[key] = dict(info, status="fetched", bytes=len(raw), age=0)
+            except urllib.error.HTTPError as e:
+                err("%s: HTTP %s from %s (cache kept)" % (name, e.code, url)); bad += 1
+                out[key] = {"status": "failed", "error": "HTTP %s" % e.code, "age": age}
+            except Exception as e:
+                err("%s: %s (%s; cache kept)" % (name, e, url)); bad += 1
+                out[key] = {"status": "failed", "error": str(e), "age": age}
+    print(json.dumps(out))
+    return 1 if bad else 0
+
+
+# ------------------------------------------------------------------ read side
+def load_json(name):
+    path = os.path.join(cache_dir(), name)
+    try:
+        with open(path, "rb") as f:
+            return json.loads(f.read()), age_of(path)
+    except FileNotFoundError:
+        return None, None
+    except Exception as e:
+        err("%s unreadable: %s" % (path, e))
+        return None, None
+
+
+def web(u):
+    return isinstance(u, str) and u.split(":", 1)[0].lower() in ("http", "https")
+
+
+def slim_channels(chs):
+    out = []
+    for c in chs:
+        if not isinstance(c, dict) or not isinstance(c.get("id"), str) or not isinstance(c.get("name"), str):
+            continue
+        urls = []
+        for u in [c.get("url")] + [s.get("url") for s in (c.get("sources") or []) if isinstance(s, dict)]:
+            if web(u) and u not in urls:   # only http(s): a poisoned list can't make the player open file:// etc.
+                urls.append(u)
+        if not urls:
+            continue
+        out.append({"id": c["id"], "name": c["name"], "group": c.get("group") or "", "country": c.get("country") or "",
+                    "res": c.get("res") or "", "urls": urls})
+    return out
+
+
+def slim_guide(g):
+    now = time.time()
+    out = {}
+    for cid, rows in (g or {}).items():
+        keep = []
+        for r in rows if isinstance(rows, list) else []:
+            if isinstance(r, list) and len(r) >= 3 and isinstance(r[0], (int, float)) and isinstance(r[1], (int, float)) and r[1] > now:
+                keep.append([int(r[0]), int(r[1]), str(r[2])])
+        if keep:
+            out[cid] = sorted(keep)[:4]
+    return out
+
+
+def settings():
+    try:
+        with open(cfg_path()) as f:
+            d = json.load(f)
+        fav = d.get("tv_favorites")
+        return [x for x in fav if isinstance(x, str)] if isinstance(fav, list) else [], d.get("tv_last") if isinstance(d.get("tv_last"), str) else ""
+    except FileNotFoundError:
+        return [], ""
+    except Exception as e:
+        err("settings.json unreadable: %s" % e)
+        return [], ""
+
+
+def data(full):
+    tv, tv_age = load_json("tv.json")
+    gd, gd_age = load_json("tv-guide.json")
+    chs = slim_channels(tv.get("channels") or []) if isinstance(tv, dict) else []
+    groups = [g for g in (tv.get("groups") or []) if isinstance(g, dict) and "id" in g] if isinstance(tv, dict) else []
+    guide = slim_guide(gd.get("guide")) if isinstance(gd, dict) else {}
+    favs, last = settings()
+    o = {"ok": True, "have_tv": bool(chs), "have_guide": bool(guide), "tv_age": tv_age, "guide_age": gd_age,
+         "stale": tv_age is None or tv_age > MAX_AGE, "store": STORE,
+         "channel_count": len(chs), "group_count": len(groups), "guide_channels": len(guide),
+         "favorites": favs, "last": last}
+    if full:
+        o.update(channels=chs, groups=groups, guide=guide)
+    print(json.dumps(o, separators=(",", ":")))
+    return 0
+
+
+def main(a):
+    if a and a[0] == "refresh" and set(a[1:]) <= {"--force"}:
+        return refresh("--force" in a)
+    if a == ["data"]:
+        return data(True)
+    if a == ["status"]:
+        return data(False)
+    print(__doc__.split("\n\n")[0], file=sys.stderr)
+    return 64
+
+
+sys.exit(main(sys.argv[1:]))

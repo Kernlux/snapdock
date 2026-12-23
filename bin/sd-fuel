@@ -1,0 +1,612 @@
+#!/usr/bin/env python3
+"""sd-fuel — the AI fuel gauge's data (SnapDock 3.3.5). Python stdlib only.
+
+  sd-fuel status            -> JSON (below), the dock gauge and the Fuel card read it
+  sd-fuel status --live     -> same, but bypasses the live-balance cache (the card's Refresh)
+  sd-fuel open              -> opens Omarchy's agents panel (omarchy-shell omarchy.agents open)
+  sd-fuel providers         -> the ids that can be the primary gauge
+
+MONEY, NOT TOKENS (owner, 21 Oct). A prepaid provider's gauge is a wallet: how much money is
+left of what was loaded. An OAuth / subscription provider has no wallet, only quota windows, and
+is never drawn as money.
+
+For a prepaid provider the level comes from, in this order:
+  1. a live balance from the provider's own API when a key is available
+     (DeepSeek: GET https://api.deepseek.com/user/balance -> balance_infos[].total_balance).
+     Keys are read from $<PROVIDER>_API_KEY, then ~/.hermes/.env, then the Hermes auth store
+     (~/.hermes/auth.json, credential_pool.<provider>[].access_token). The key is never printed,
+     logged or cached. Answers are cached ~/.cache/snapdock/fuel-live-<provider>.json for 300 s.
+  2. a balance inside Omarchy's own usage record (balance.funded > 0).
+  3. spent = sum(tokens per model x price per model) from the Hermes ledger, priced with
+     bin/sd-prices.json (the ledger's own recorded cost always wins over the price table), against
+     the owner's budget setting gauge.budget.<provider> (also gauge.budget).
+  4. nothing works -> the wallet is null and the gauge says "no wallet data". It never fakes a tank.
+
+The "scale" (what a full tank means) is: the owner's budget when set, else the record's funded
+amount, else live remaining + lifetime spend (the money loaded so far — a top-up moves the needle
+up, spending moves it down). That derivation is flagged `derived: true` so the card can say so.
+
+What it reads (never invents a number):
+  * Omarchy's agent usage records  $XDG_STATE_HOME/omarchy/agents/usage/<id>.json
+      limits[] {label, percent 0..1, resetsAt}, balance {remaining, funded, ...}, todayTotalTokens,
+      modelUsage {model: {inputTokens, outputTokens, cacheReadInputTokens, cacheCreationInputTokens}}
+  * Hermes's ledger  ~/.hermes/state.db, table session_model_usage (billing_provider, token columns,
+      api_call_count, actual_cost_usd / estimated_cost_usd, first_seen / last_seen epoch)
+  * bin/sd-prices.json (source + date in the file) for any model the ledger did not price
+  * the primary provider: SnapDock setting gauge.provider (default "claude")
+
+status JSON:
+  { level: 0..1 | null, provider, kind, label, note, resetsAt, source: "wallet"|"limits"|null,
+    estimated: bool, currencySymbol, wallet: {...}|null, updatedAt,
+    agents: [ { id, name, kind, ready, tier, todayTokens, totalTokens, todayEstimated,
+                limits:[{label,percent,resetsAt}], balance:{...}|null,
+                wallet: {state:"live"|"record"|"computed"|"none", remaining, total, spent,
+                         currency, derived, stale} | null,
+                level: 0..1|null, source, note,
+                cost:{today,total}, requests:{today,total},
+                models:[{name,today,total,calls,cost,todayCost,priced}], days:[{date,tokens}],
+                ledger: bool } ] }
+"""
+# --- SECURITY: test hooks are inert in an installed copy. The environment variables below exist only so the test-suite can point this tool at a fake
+# server, a fake tool or a temp folder. In the INSTALLED package (/usr/share/snapdock) they are removed before anything reads them, so nothing that can
+# set the dock's environment (a poisoned environment.d file, a user unit) can redirect a request, swap a tool for another program or change what runs.
+import os as _os
+if _os.path.realpath(__file__).startswith("/usr/share/snapdock/"):
+    for _k in [k for k in _os.environ if k.startswith(("SD_", "SNAPDOCK_ALARMS_", "SNAPDOCK_STORE", "SNAPDOCK_STATE", "SNAPDOCK_CATALOG")) or k in ("WHISPER_CLI", "GGML_BACKEND_PATH", "LANMOUSE_BIN", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "PYTHONHTTPSVERIFY")]:
+        del _os.environ[_k]
+
+import glob
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import time
+import urllib.request
+from datetime import datetime
+
+HOME = os.path.expanduser("~")
+STATE = os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state")
+CONF = os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")
+CACHE = os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache")
+USAGE_DIR = os.environ.get("SD_FUEL_USAGE_DIR") or os.path.join(STATE, "omarchy", "agents", "usage")
+LEDGER = os.environ.get("SD_FUEL_LEDGER") or os.path.join(HOME, ".hermes", "state.db")
+SETTINGS = os.path.join(CONF, "snapdock", "settings.json")
+HERMES_ENV = os.path.join(HOME, ".hermes", ".env")
+HERMES_AUTH = os.path.join(HOME, ".hermes", "auth.json")
+HERE = os.path.dirname(os.path.abspath(__file__))
+PRICES = os.environ.get("SD_FUEL_PRICES") or os.path.join(HERE, "sd-prices.json")
+LIVE_TTL = int(os.environ.get("SD_FUEL_LIVE_TTL") or 300)
+
+# Hermes ledger billing_provider -> Omarchy usage record id
+LEDGER_TO_RECORD = {"anthropic": "anthropic-api", "nvidia": "nvidia", "groq": "groq", "openai": "codex",
+                    "fireworks": "fireworks", "gemini": "gemini", "google": "gemini", "nous": "nous"}
+LEDGER_TO_RECORD_REV = {v: k for k, v in LEDGER_TO_RECORD.items()}
+NAMES = {"gemini": "Gemini", "nous": "Nous", "custom": "Custom", "openrouter": "OpenRouter", "": "Other",
+         "anthropic-api": "Anthropic API", "deepseek": "DeepSeek"}
+
+# prepaid = has a wallet (money); quota = OAuth / subscription / free tier (windows only)
+KIND = {
+    "deepseek": "prepaid", "anthropic-api": "prepaid", "fireworks": "prepaid", "openrouter": "prepaid",
+    "xai": "prepaid", "mistral": "prepaid", "together": "prepaid", "moonshot": "prepaid",
+    "claude": "quota", "codex": "quota", "copilot": "quota", "nvidia": "quota", "groq": "quota",
+    "gemini": "quota", "nous": "quota", "qwen": "quota", "bigmodel": "quota",
+    "custom": "unknown", "other": "unknown", "": "unknown",
+}
+# live wallet endpoints: ledger-provider name -> how to read it
+BALANCE_ENDPOINTS = {
+    "deepseek": {"url": "https://api.deepseek.com/user/balance", "parser": "deepseek"},
+}
+CURRENCY_SYMBOL = {"USD": "$", "EUR": "€", "GBP": "£", "CNY": "¥", "CAD": "C$", "AUD": "A$"}
+
+
+def _fmt(n):
+    n = float(n or 0)
+    if n >= 1e9: return "%.2f B" % (n / 1e9)
+    if n >= 1e6: return "%.1f M" % (n / 1e6)
+    if n >= 1e3: return "%.1f k" % (n / 1e3)
+    return "%d" % n
+
+
+def money(v, cur="USD"):
+    sym = CURRENCY_SYMBOL.get((cur or "USD").upper())
+    return ("%s%.2f" % (sym, float(v or 0))) if sym else ("%.2f %s" % (float(v or 0), cur or "USD"))
+
+
+def setting(key, default=None):
+    try:
+        with open(SETTINGS) as f:
+            v = json.load(f).get(key)
+            return default if v in (None, "") else v
+    except Exception:
+        return default
+
+
+def num(x):
+    try:
+        return float(str(x).replace("$", "").replace(",", "").strip())
+    except Exception:
+        return 0.0
+
+
+def budget_setting(provider):
+    """Owner-set topped-up amount: gauge.budget.<provider>, else the plain gauge.budget."""
+    for k in ("gauge.budget.%s" % provider, "gauge.budget"):
+        v = setting(k, None)
+        if v is not None:
+            try:
+                f = num(v)
+                if f > 0:
+                    return f
+            except Exception:
+                pass
+    return None
+
+
+def prices():
+    try:
+        with open(PRICES) as f:
+            return json.load(f)
+    except Exception:
+        return {"providers": {}}
+
+
+def price_for(table, provider, model):
+    p = (table.get("providers") or {}).get(provider) or {}
+    models = p.get("models") or {}
+    if model in models:
+        return models[model]
+    # prefix match: "deepseek-flash-2026" -> "deepseek-flash"
+    for name in sorted(models, key=len, reverse=True):
+        if model and str(model).startswith(name):
+            return models[name]
+    return p.get("default")
+
+
+def price_cost(price, inp, out, cache_r, cache_w):
+    """USD for the given token counts at a prices-table entry (per 1M tokens)."""
+    if not price:
+        return None
+    per = 1e6
+    return (float(inp or 0) * num(price.get("input")) + float(out or 0) * num(price.get("output"))
+            + float(cache_r or 0) * num(price.get("cache_read")) + float(cache_w or 0) * num(price.get("cache_write"))) / per
+
+
+def model_tokens(mu):
+    tot = 0
+    for m in (mu or {}).values():
+        if isinstance(m, dict):
+            for k in ("inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens"):
+                tot += int(num(m.get(k)))
+    return tot
+
+
+def records():
+    out = {}
+    for p in sorted(glob.glob(os.path.join(USAGE_DIR, "*.json"))):
+        try:
+            with open(p) as f:
+                r = json.load(f)
+        except Exception:
+            continue
+        rid = r.get("id") or os.path.basename(p)[:-5]
+        limits = []
+        for l in r.get("limits") or []:
+            if not isinstance(l, dict):
+                continue
+            pc = l.get("percent")
+            if pc is None:
+                continue
+            pc = num(pc)
+            if pc > 1.0:          # a record that writes 0..100
+                pc = pc / 100.0
+            limits.append({"label": l.get("label") or l.get("title") or "Limit", "percent": max(0.0, min(1.0, pc)), "resetsAt": l.get("resetsAt") or ""})
+        bal = r.get("balance") if isinstance(r.get("balance"), dict) else None
+        if bal is not None:
+            bal = {"remaining": num(bal.get("remaining")), "funded": num(bal.get("funded")), "spent": num(bal.get("spent")),
+                   "currency": bal.get("currency") or "USD", "estimated": bool(bal.get("estimated"))}
+        out[rid] = {
+            "id": rid, "name": r.get("name") or rid, "ready": bool(r.get("ready", True)), "tier": r.get("tierLabel") or "",
+            "todayTokens": int(num(r.get("todayTotalTokens"))), "totalTokens": model_tokens(r.get("modelUsage")),
+            "todayEstimated": False, "limits": limits, "balance": bal, "ledger": False, "updatedAt": r.get("updatedAt") or "",
+        }
+    return out
+
+
+COST_EXPR = "case when coalesce(actual_cost_usd, 0) > 0 then actual_cost_usd else coalesce(estimated_cost_usd, 0) end"
+
+
+def ledger():
+    """provider -> {total, today, cost, costToday} from Hermes's ledger (read-only; missing db = nothing)."""
+    out = {}
+    if not os.path.exists(LEDGER):
+        return out
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % LEDGER, uri=True, timeout=2)
+        midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        tok = "input_tokens + output_tokens + cache_read_tokens + cache_write_tokens"
+        for prov, tot, today, cost, cost_today in con.execute(
+                "select billing_provider, sum(" + tok + "),"
+                " sum(case when coalesce(last_seen, 0) >= ? then " + tok + " else 0 end),"
+                " sum(" + COST_EXPR + "),"
+                " sum(case when coalesce(last_seen, 0) >= ? then " + COST_EXPR + " else 0 end)"
+                " from session_model_usage group by billing_provider", (midnight, midnight)):
+            out[prov or ""] = {"total": int(tot or 0), "today": int(today or 0),
+                               "cost": round(float(cost or 0), 4), "costToday": round(float(cost_today or 0), 4)}
+        con.close()
+    except Exception:
+        pass
+    return out
+
+
+def ledger_detail(table):
+    """provider -> {models:[{name,today,total,calls,cost,todayCost,priced}], days:[{date,tokens}],
+    todayCost, todayRequests, cost, requests, unpriced}
+    The DeepSeek-dashboard level of detail. Recorded cost wins; otherwise the price table prices
+    the tokens (and `priced` says which)."""
+    out = {}
+    if not os.path.exists(LEDGER):
+        return out
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % LEDGER, uri=True, timeout=2)
+        midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        tok = "input_tokens + output_tokens + cache_read_tokens + cache_write_tokens"
+        for (prov, model, inp, outp, cr, cw, calls, cost, cost_today, tinp, toutp, tcr, tcw,
+             actual, estimated) in con.execute(
+                "select coalesce(billing_provider,''), model, sum(input_tokens), sum(output_tokens),"
+                " sum(cache_read_tokens), sum(cache_write_tokens), sum(coalesce(api_call_count,0)),"
+                " sum(" + COST_EXPR + "),"
+                " sum(case when coalesce(last_seen,0) >= ? then " + COST_EXPR + " else 0 end),"
+                " sum(case when coalesce(last_seen,0) >= ? then input_tokens else 0 end),"
+                " sum(case when coalesce(last_seen,0) >= ? then output_tokens else 0 end),"
+                " sum(case when coalesce(last_seen,0) >= ? then cache_read_tokens else 0 end),"
+                " sum(case when coalesce(last_seen,0) >= ? then cache_write_tokens else 0 end),"
+                " sum(coalesce(actual_cost_usd,0)), sum(coalesce(estimated_cost_usd,0))"
+                " from session_model_usage group by billing_provider, model", (midnight,) * 5):
+            prov = prov or ""
+            d = out.setdefault(prov, {"models": [], "days": [], "todayCost": 0.0, "todayRequests": 0,
+                                      "cost": 0.0, "requests": 0, "unpriced": 0})
+            total = int((inp or 0) + (outp or 0) + (cr or 0) + (cw or 0))
+            today = int((tinp or 0) + (toutp or 0) + (tcr or 0) + (tcw or 0))
+            c = float(cost or 0)
+            ct = float(cost_today or 0)
+            priced = True
+            from_table = False
+            if c <= 0 and total > 0:
+                pr = price_for(table, prov, model)
+                est = price_cost(pr, inp, outp, cr, cw)
+                if est is None:
+                    priced = False
+                    d["unpriced"] += 1
+                else:
+                    c = est
+                    ct = price_cost(pr, tinp, toutp, tcr, tcw) or 0.0
+                    from_table = True
+            # a cost Hermes only estimated (no billed actual) and a cost we priced from the table
+            # are both "estimated" — the card marks them so nobody reads them as billed money
+            if from_table or (float(actual or 0) <= 0 and float(estimated or 0) > 0):
+                d["estimatedCosts"] = d.get("estimatedCosts", 0) + 1
+            d["models"].append({"name": model or "unknown", "today": today, "total": total,
+                                "calls": int(calls or 0), "cost": round(c, 4), "todayCost": round(ct, 4),
+                                "priced": priced})
+            d["cost"] += c
+            d["todayCost"] += ct
+            d["requests"] += int(calls or 0)
+            d["todayRequests"] = d["todayRequests"]  # filled below
+        for prov, day, tokens in con.execute(
+                "select coalesce(billing_provider,''), date(last_seen,'unixepoch','localtime'), sum(" + tok + ")"
+                " from session_model_usage where coalesce(last_seen,0) >= strftime('%s','now') - 7*86400"
+                " group by 1, 2 order by 2"):
+            out.setdefault(prov or "", {"models": [], "days": [], "todayCost": 0.0, "todayRequests": 0,
+                                        "cost": 0.0, "requests": 0, "unpriced": 0})["days"].append(
+                {"date": day, "tokens": int(tokens or 0)})
+        for prov, calls, cost in con.execute(
+                "select coalesce(billing_provider,''), sum(coalesce(api_call_count,0)),"
+                " sum(" + COST_EXPR + ")"
+                " from session_model_usage where coalesce(last_seen,0) >= ? group by billing_provider", (midnight,)):
+            d = out.setdefault(prov or "", {"models": [], "days": [], "todayCost": 0.0, "todayRequests": 0,
+                                            "cost": 0.0, "requests": 0, "unpriced": 0})
+            d["todayRequests"] = int(calls or 0)
+            if float(cost or 0) > 0:
+                d["todayCost"] = round(float(cost), 4)
+        for d in out.values():
+            d["models"].sort(key=lambda m: -m["total"])
+            d["cost"] = round(d["cost"], 4)
+            d["todayCost"] = round(d["todayCost"], 4)
+        con.close()
+    except Exception:
+        pass
+    return out
+
+
+# ------------------------------------------------------------------ live wallets
+def _key_for(provider):
+    """The provider's API key, from env -> ~/.hermes/.env -> the Hermes auth store.
+    Never printed, logged or written anywhere."""
+    env_name = provider.upper().replace("-", "_") + "_API_KEY"
+    v = os.environ.get(env_name)
+    if v:
+        return v
+    try:
+        with open(HERMES_ENV) as f:
+            for line in f:
+                s = line.strip()
+                if s.startswith(env_name + "="):
+                    val = s.split("=", 1)[1].strip().strip('"').strip("'")
+                    if val:
+                        return val
+    except Exception:
+        pass
+    try:
+        with open(HERMES_AUTH) as f:
+            pool = (json.load(f).get("credential_pool") or {}).get(provider) or []
+        for c in pool:
+            if not isinstance(c, dict):
+                continue
+            for k in ("access_token", "api_key", "secret", "token"):
+                if c.get(k):
+                    return c[k]
+    except Exception:
+        pass
+    return None
+
+
+def _cache_path(provider):
+    return os.path.join(CACHE, "snapdock", "fuel-live-%s.json" % provider)
+
+
+def _cache_read(provider):
+    try:
+        with open(_cache_path(provider)) as f:
+            d = json.load(f)
+        if isinstance(d, dict) and "at" in d:
+            return d
+    except Exception:
+        pass
+    return None
+
+
+def _cache_write(provider, d):
+    try:
+        os.makedirs(os.path.dirname(_cache_path(provider)), exist_ok=True)
+        tmp = _cache_path(provider) + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(d, f)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, _cache_path(provider))
+    except Exception:
+        pass
+
+
+def live_balance(provider, force=False):
+    """{currency, total, granted, toppedUp, at, stale} | None. Cached LIVE_TTL seconds;
+    on a fetch error the last answer is returned flagged stale — a known balance beats no balance."""
+    ep = BALANCE_ENDPOINTS.get(provider)
+    if not ep:
+        return None
+    cached = _cache_read(provider)
+    if cached and not force and (time.time() - float(cached.get("at") or 0)) < LIVE_TTL:
+        return cached
+    if os.environ.get("SD_FUEL_OFFLINE"):
+        if cached:
+            cached["stale"] = True
+        return cached
+    key = _key_for(provider)
+    if not key:
+        return cached
+    try:
+        req = urllib.request.Request(ep["url"], headers={"Authorization": "Bearer " + key,
+                                                         "Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=4) as r:
+            body = json.loads(r.read().decode() or "{}")
+        infos = body.get("balance_infos") or []
+        if not infos:
+            return cached
+        # prefer USD, else the first currency the provider reports
+        pick = None
+        for b in infos:
+            if str(b.get("currency", "")).upper() == "USD":
+                pick = b
+                break
+        pick = pick or infos[0]
+        d = {"at": time.time(), "currency": pick.get("currency") or "USD",
+             "total": num(pick.get("total_balance")), "granted": num(pick.get("granted_balance")),
+             "toppedUp": num(pick.get("topped_up_balance")), "available": bool(body.get("is_available", True)),
+             "source": ep["url"], "stale": False}
+        _cache_write(provider, d)
+        return d
+    except Exception:
+        if cached:
+            cached["stale"] = True
+            return cached
+        return None
+
+
+def wallet_for(rec, led, table, force=False):
+    """The prepaid wallet for a record: state live|record|computed|none."""
+    rid = rec["id"]
+    prov = LEDGER_TO_RECORD_REV.get(rid, rid)          # ledger / API provider name
+    budget = budget_setting(rid) or budget_setting(prov)
+    spent = (led.get(prov) or {}).get("cost")
+    if spent is None:
+        spent = (led.get(rid) or {}).get("cost") or 0.0
+    spent = round(float(spent or 0), 4)
+    # 1. the usage record's own balance
+    bal = rec.get("balance")
+    if bal and bal.get("funded", 0) > 0:
+        return {"state": "record", "remaining": round(bal["remaining"], 4), "total": round(bal["funded"], 4),
+                "spent": spent, "currency": bal.get("currency") or "USD", "derived": False,
+                "stale": False, "source": "usage record"}
+    # 2. the provider's live balance API
+    live = live_balance(prov, force=force)
+    if live:
+        remaining = round(float(live["total"]), 4)
+        total = budget if budget else round(remaining + spent, 4)
+        return {"state": "live", "remaining": remaining, "total": total, "spent": spent,
+                "currency": live.get("currency") or "USD", "derived": not bool(budget),
+                "stale": bool(live.get("stale")), "source": "provider API",
+                "asOf": int(live.get("at") or 0)}
+    # 3. budget minus priced spend
+    if budget:
+        return {"state": "computed", "remaining": round(max(0.0, budget - spent), 4), "total": round(budget, 4),
+                "spent": spent, "currency": "USD", "derived": False, "stale": False, "source": "budget − spend"}
+    return None
+
+
+def level_of(a):
+    """(level, source, worst_limit) — money for a prepaid wallet, quota windows otherwise."""
+    kind = a.get("kind")
+    if kind == "prepaid":
+        w = a.get("wallet")
+        if w and float(w.get("total") or 0) > 0:
+            rem = max(0.0, float(w["remaining"]))
+            tot = float(w["total"])
+            lv = rem / tot
+            lv = 0.0 if rem <= 0 else min(1.0, lv)
+            return lv, "wallet", None
+        if a.get("limits"):
+            worst = max(a["limits"], key=lambda l: l["percent"])
+            return max(0.0, min(1.0, 1.0 - worst["percent"])), "limits", worst
+        return None, None, None
+    if kind == "quota":
+        if a.get("limits"):
+            worst = max(a["limits"], key=lambda l: l["percent"])
+            return max(0.0, min(1.0, 1.0 - worst["percent"])), "limits", worst
+        return None, None, None
+    # unknown: fall back to whatever real data exists, but never invent a tank
+    if a.get("balance") and a["balance"].get("funded", 0) > 0:
+        return max(0.0, min(1.0, a["balance"]["remaining"] / a["balance"]["funded"])), "wallet", None
+    if a.get("limits"):
+        worst = max(a["limits"], key=lambda l: l["percent"])
+        return max(0.0, min(1.0, 1.0 - worst["percent"])), "limits", worst
+    return None, None, None
+
+
+def note_for(a):
+    """The plain-English line when there is no gauge to draw. Never a fake full tank."""
+    kind = a.get("kind")
+    if kind == "prepaid":
+        if not a.get("wallet"):
+            return "no wallet data"
+        return ""
+    if kind == "quota":
+        if not a.get("limits"):
+            if a.get("todayTokens") or a.get("totalTokens"):
+                return ""          # tokens are real data; the headline uses them
+            return "no quota data"
+        return ""
+    if a.get("wallet") or a.get("limits"):
+        return ""
+    return "no gauge data"
+
+
+def status(force_live=False):
+    table = prices()
+    recs = records()
+    led = ledger()
+    detail = ledger_detail(table)
+    for prov, t in led.items():
+        rid = LEDGER_TO_RECORD.get(prov, prov or "other")
+        if rid in recs:
+            a = recs[rid]
+            # the record's own counters win; the ledger fills what the record lacks
+            if a["totalTokens"] <= 0:
+                a["totalTokens"] = t["total"]; a["ledger"] = True
+            if a["todayTokens"] <= 0 and t["today"] > 0:
+                a["todayTokens"] = t["today"]; a["todayEstimated"] = True; a["ledger"] = True
+        else:
+            recs[rid] = {"id": rid, "name": NAMES.get(prov, prov.capitalize() if prov else "Other"), "ready": True,
+                         "tier": "Hermes ledger", "todayTokens": t["today"], "totalTokens": t["total"],
+                         "todayEstimated": True, "limits": [], "balance": None, "ledger": True, "updatedAt": ""}
+    agents = []
+    for a in recs.values():
+        if not a["ready"] and a["totalTokens"] == 0 and not a["limits"] and not a["balance"]:
+            continue
+        a["kind"] = KIND.get(a["id"], "unknown")
+        # detail first — a prepaid wallet may need the priced spend
+        prov = LEDGER_TO_RECORD_REV.get(a["id"], a["id"])
+        d = detail.get(prov) or detail.get(a["id"]) or {}
+        a["models"] = d.get("models") or []
+        a["days"] = d.get("days") or []
+        a["todayCost"] = d.get("todayCost") or 0.0
+        a["todayRequests"] = d.get("todayRequests") or 0
+        a["cost"] = {"today": round(float(d.get("todayCost") or 0.0), 4), "total": round(float(d.get("cost") or 0.0), 4),
+                     "estimated": bool(d.get("estimatedCosts")), "unpriced": int(d.get("unpriced") or 0)}
+        a["requests"] = {"today": int(d.get("todayRequests") or 0), "total": int(d.get("requests") or 0)}
+        if a["kind"] == "prepaid":
+            a["wallet"] = wallet_for(a, led, table, force=force_live)
+            if a["wallet"] and a["wallet"]["spent"] is None:
+                a["wallet"]["spent"] = a["cost"]["total"]
+        else:
+            a["wallet"] = None
+        lv, src, worst = level_of(a)
+        a["level"] = lv
+        a["source"] = src
+        a["note"] = note_for(a)
+        if a["kind"] == "prepaid" and a["wallet"] is None:
+            a["balance"] = a["balance"]     # kept for older cards; the card reads wallet
+        agents.append(a)
+    # agents with gauge data first, then by tokens
+    agents.sort(key=lambda a: (a["level"] is None, -(a["totalTokens"] or 0)))
+    primary = str(setting("gauge.provider", "claude"))
+    # 3.3.0: the SELECTED gauge is the first entry — never Claude on top while DeepSeek is selected
+    agents.sort(key=lambda a: (0 if a["id"] == primary else 1, a["level"] is None, -(a["totalTokens"] or 0)))
+    prim = next((a for a in agents if a["id"] == primary), None)
+    level, src, worst = (None, None, None)
+    label, resets, note = "", "", ""
+    if prim:
+        level, src, worst = prim["level"], prim["source"], None
+        if prim.get("limits"):
+            worst = max(prim["limits"], key=lambda l: l["percent"])
+        w = prim.get("wallet")
+        if prim["kind"] == "prepaid" and w:
+            label = "%s · %s of %s left" % (prim["name"], money(w["remaining"], w["currency"]), money(w["total"], w["currency"]))
+            note = "scale: %s loaded (%s)" % (money(w["total"], w["currency"]), "derived" if w.get("derived") else "owner budget")
+            if w.get("stale"):
+                note += " · last known balance"
+        elif prim["kind"] == "quota" and worst:
+            label = "%s · %s" % (prim["name"], worst["label"])
+            resets = worst.get("resetsAt") or ""
+        elif prim.get("todayTokens"):
+            # a token figure IS data: never say "No limit data" next to a real number
+            label = "%s · %s tokens today" % (prim["name"], _fmt(prim["todayTokens"]))
+            note = prim.get("note") or ""
+        elif prim.get("totalTokens"):
+            label = "%s · %s tokens so far" % (prim["name"], _fmt(prim["totalTokens"]))
+            note = prim.get("note") or ""
+        else:
+            label = "%s · %s" % (prim["name"], prim.get("note") or "no data")
+            note = prim.get("note") or ""
+    else:
+        label = "No usage record for %s" % primary
+        note = "no wallet data"
+    cur = (prim or {}).get("wallet", {}).get("currency") if prim and prim.get("wallet") else "USD"
+    return {"level": level, "provider": primary, "kind": (prim or {}).get("kind", "unknown"),
+            "label": label, "note": note, "resetsAt": resets, "source": src,
+            "estimated": bool(prim and prim["kind"] == "prepaid" and (prim.get("wallet") or {}).get("derived")),
+            "currencySymbol": CURRENCY_SYMBOL.get((cur or "USD").upper(), "$"),
+            "wallet": (prim or {}).get("wallet"),
+            "updatedAt": datetime.now().astimezone().isoformat(timespec="seconds"), "agents": agents}
+
+
+def main():
+    args = [a for a in sys.argv[1:] if not a.startswith("-")]
+    flags = [a for a in sys.argv[1:] if a.startswith("-")]
+    cmd = args[0] if args else "status"
+    force = "--live" in flags
+    if cmd == "status":
+        print(json.dumps(status(force_live=force)))
+    elif cmd == "providers":
+        print(json.dumps([{"id": a["id"], "name": a["name"]} for a in status()["agents"]]))
+    elif cmd == "open":
+        try:
+            subprocess.Popen(["omarchy-shell", "omarchy.agents", "open"], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        except FileNotFoundError:
+            print("omarchy-shell not found", file=sys.stderr); sys.exit(1)
+    else:
+        print(__doc__); sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

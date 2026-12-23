@@ -1,0 +1,198 @@
+#!/usr/bin/env bash
+# SnapDock 4.0 CLI. One instance, no hooks, no root, no remote code.
+set -u
+HERE="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+LIB="${SNAPDOCK_LIB:-$HERE}"
+SHELL_DIR="$LIB/shell"; [ -d "$SHELL_DIR" ] || SHELL_DIR=/usr/share/snapdock/shell
+RT="${XDG_RUNTIME_DIR:-/tmp}"
+LOCK="$RT/snapdock.lock"
+LOG_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/snapdock"; mkdir -p "$LOG_DIR"; chmod 700 "$LOG_DIR" 2>/dev/null   # private to the user: the log, caches and radio data inside are nobody else's business
+LOG="$LOG_DIR/snapdock.log"
+UNIT=snapdock.service
+
+die(){ echo "snapdock: $*" >&2; exit 1; }
+
+# --- legacy launcher repair ---------------------------------------------------
+# 3.x wrote snapdock launchers (snapdock-web-<site>.desktop, snapdock.desktop,
+# snapdock-tasks.desktop) pointing at /usr/lib/snapdock/icons3d/*.svg. 4.0 moved
+# the art to shell/icons, so those leftovers showed up in the app grid as
+# iconless duplicates of apps the user already has ("Task Manager", a second
+# YouTube, a blank TikTok). Repair our own entries in place, once, without
+# touching anyone else's:
+#   * an Icon= that is an absolute path which no longer exists is repointed at
+#     the matching art (web-<host>@128.png or <basename>@128.png), or dropped
+#     when there is no art for it;
+#   * a launcher for a 3.x subcommand 4.0 dropped is pointed at the equivalent
+#     (settings -> card settings) or hidden with NoDisplay=true;
+#   * an entry whose Exec= another launcher already provides is hidden too.
+# Idempotent: a second run changes nothing. Only files named snapdock*.desktop
+# inside the user's own applications directory are ever written.
+desktop_migrate() {
+  local dir="${XDG_DATA_HOME:-$HOME/.local/share}/applications" icons="$SHELL_DIR/icons"
+  local icons_alt="/usr/share/snapdock/shell/icons"
+  [ -d "$icons" ] || icons="$icons_alt"
+  [ -d "$dir" ] || return 0
+  local f tmp icon base url host cand exec_line sub other x
+  local supported=" run start stop status enable disable search results find pin unpin get set world-add world-rm uninstall version migrate card state "
+  for f in "$dir"/snapdock*.desktop; do
+    [ -f "$f" ] || continue
+    tmp="$f.migrate.$$"
+    cp -f "$f" "$tmp" || continue
+    icon=$(sed -n 's/^Icon=//p' "$tmp" | head -n1)
+    case "$icon" in
+      /*) if [ ! -f "$icon" ]; then
+            url=$(sed -n 's|^Exec=.*\(https\?://[^ ]*\).*|\1|p' "$tmp" | head -n1)
+            host=$(printf '%s' "${url#*://}" | cut -d/ -f1)
+            base=$(basename "$icon"); base=${base%.*}
+            for cand in "web-$host@128.png" "web-www.$host@128.png" "web-${host#www.}@128.png" "${base:+$base@128.png}"; do
+              if [ -n "$cand" ] && [ -f "$icons/$cand" ]; then icon="$icons/$cand"; break; fi
+            done
+            case "$icon" in
+              /*) if [ -f "$icon" ]; then
+                    sed -i "s|^Icon=.*|Icon=$icon|" "$tmp"
+                    echo "migrate: $(basename "$f") icon -> $icon" >>"$LOG"
+                  else
+                    sed -i '/^Icon=/d' "$tmp"
+                    echo "migrate: $(basename "$f") icon dropped (no art for ${host:-unknown})" >>"$LOG"
+                  fi ;;
+              *) sed -i '/^Icon=/d' "$tmp"
+                 echo "migrate: $(basename "$f") icon dropped (broken path)" >>"$LOG" ;;
+            esac
+          fi ;;
+    esac
+    # 2. a launcher for a 3.x command that 4.0 no longer has: point it at the
+    #    equivalent, or hide it rather than leave a tile that cannot launch.
+    x=$(sed -n 's/^Exec=//p' "$tmp" | head -n1)
+    case "$x" in
+      */snapdock\ settings|*/snapdock\ settings\ *)
+        sed -i "s|^Exec=.*|Exec=/usr/bin/snapdock card settings|" "$tmp"
+        echo "migrate: $(basename "$f") exec -> snapdock card settings" >>"$LOG" ;;
+      */snapdock\ *)
+        sub=${x#*snapdock }; sub=${sub%% *}
+        case "$supported" in
+          *" $sub "*) : ;;
+          *) if ! grep -q '^NoDisplay=true' "$tmp"; then
+               printf 'NoDisplay=true\n' >>"$tmp"
+               echo "migrate: $(basename "$f") hidden (no '$sub' command in 4.0)" >>"$LOG"
+             fi ;;
+        esac ;;
+    esac
+    exec_line=$(sed -n 's/^Exec=//p' "$tmp" | head -n1)
+    other=""
+    if [ -n "$exec_line" ]; then
+      other=$(grep -l -F -- "Exec=$exec_line" "$dir"/*.desktop /usr/share/applications/*.desktop 2>/dev/null \
+              | grep -v -F -x "$f" | grep -v -F "snapdock-web-" | head -n1)
+      [ -n "$other" ] && grep -q '^NoDisplay=true' "$other" 2>/dev/null && other=""
+    fi
+    if [ -n "$other" ] && ! grep -q '^NoDisplay=true' "$tmp"; then
+      printf 'NoDisplay=true\n' >>"$tmp"
+      echo "migrate: $(basename "$f") hidden (same launch as $(basename "$other"))" >>"$LOG"
+    fi
+    if cmp -s "$f" "$tmp"; then rm -f "$tmp"; else mv -f "$tmp" "$f"; fi
+  done
+}
+
+# One dock at a time. -o keeps the lock descriptor out of the dock's children; -E 75
+# makes "held by someone" distinguishable from a real failure.
+# Memory behaviour of the dock process only (4.0.0-29): one malloc arena and an early give-back of freed memory. The 24 h test found the dock's resident
+# memory creeping up by about 2.5 MB/h under hostile use; opening the clock / help / weather cards kept 10-20 kB each time, and with these settings that fell
+# to about 0 (tests/leakhunt-dell.sh, 200 opens each). They are plain allocator settings: no code, no privilege, no network.
+run_dock(){ MALLOC_ARENA_MAX=1 MALLOC_TRIM_THRESHOLD_=131072 MALLOC_MMAP_THRESHOLD_=131072 flock -n -o -E 75 "$LOCK" quickshell -n -p "$SHELL_DIR" >>"$LOG" 2>&1; }
+
+case "${1:-}" in
+  run)   # foreground; used by the systemd unit. Single instance via flock.
+    # keep the log small: a log over 2 MB is moved aside (one old copy is kept) before the dock starts. (4.0.0-26 let it grow to 21 MB.)
+    if [ -f "$LOG" ] && [ "$(stat -c %s "$LOG" 2>/dev/null || echo 0)" -gt 2097152 ]; then mv -f "$LOG" "$LOG.1" 2>/dev/null; fi
+    desktop_migrate   # repair 3.x launcher leftovers once, before the UI loads
+    export SNAPDOCK_BIN="$LIB/bin/sd-settings"
+    # -o closes the lock descriptor before quickshell execs, so nothing the dock
+    # starts (an app opened from the dock) inherits the lock. Without it a launched
+    # app keeps "already running" true long after the dock is gone, and the dock
+    # refuses to start until that app is closed (it blocked two restarts today).
+    run_dock
+    rc=$?
+    if [ "$rc" = 75 ] && ! pgrep -f "quickshell.*-p $SHELL_DIR" >/dev/null; then
+      # The lock is held but no dock is running: a leftover that inherited the fd
+      # from a build older than this one. The lock file is disposable, so drop it
+      # and take a fresh one instead of staying dead until that app is closed.
+      echo "snapdock: clearing a stale lock (held by something that is not the dock)" >&2
+      rm -f "$LOCK"
+      run_dock
+      rc=$?
+    fi
+    [ "$rc" = 75 ] && { echo "snapdock: already running (lock $LOCK)" >&2; exit 0; }   # exit 0: never a "failure" a supervisor would retry
+    exit $rc ;;
+  start) # detached, for manual use
+    pgrep -f "quickshell.*-p $SHELL_DIR" >/dev/null && die "already running"
+    # same ceilings as the service unit, when systemd-run is available (a runaway child can never exhaust the desktop)
+    if command -v systemd-run >/dev/null 2>&1 && systemctl --user is-system-running >/dev/null 2>&1 || systemctl --user show-environment >/dev/null 2>&1; then
+      # a transient unit does NOT inherit this shell's environment: hand over exactly what the dock needs, nothing else
+      # (without this a dock started with another config/state dir silently read the user's real one)
+      envs=(--setenv=SNAPDOCK_LIMITED=1)
+      for v in XDG_CONFIG_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_DATA_HOME XDG_DATA_DIRS XDG_RUNTIME_DIR SNAPDOCK_LIB \
+               WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE XDG_CURRENT_DESKTOP; do
+        [ -n "${!v:-}" ] && envs+=("--setenv=$v=${!v}")
+      done
+      systemd-run --user --quiet --collect --unit="snapdock-dev-$$" -p TasksMax=400 -p MemoryMax=1536M -p MemorySwapMax=0 \
+        "${envs[@]}" "$0" run >>"$LOG" 2>&1 && { echo "started, limited to 400 tasks / 1.5 GB (log: $LOG)"; exit 0; }
+    fi
+    setsid -f "$0" run >>"$LOG" 2>&1 ; echo "started (log: $LOG)" ;;
+  stop)   # bounded: ask nicely (5 s), then SIGTERM this dock's pid (3 s), then SIGKILL. Never hangs, never touches other processes.
+    pids=$(pgrep -f "quickshell.*-p $SHELL_DIR" || true)
+    [ -z "$pids" ] && { echo "not running"; exit 0; }
+    timeout 5 quickshell kill -p "$SHELL_DIR" >/dev/null 2>&1 || true
+    for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -f "quickshell.*-p $SHELL_DIR" >/dev/null || break; sleep 0.5; done
+    pids=$(pgrep -f "quickshell.*-p $SHELL_DIR" || true)
+    if [ -n "$pids" ]; then echo "snapdock: did not exit on request, terminating pid $pids" >&2; kill -TERM $pids 2>/dev/null || true
+      for _ in 1 2 3 4 5 6; do pgrep -f "quickshell.*-p $SHELL_DIR" >/dev/null || break; sleep 0.5; done
+      pids=$(pgrep -f "quickshell.*-p $SHELL_DIR" || true); [ -n "$pids" ] && kill -KILL $pids 2>/dev/null || true
+    fi
+    echo "stopped" ;;
+  status)
+    if pgrep -f "quickshell.*-p $SHELL_DIR" >/dev/null; then echo "running pid $(pgrep -f "quickshell.*-p $SHELL_DIR" | tr '\n' ' ')"; else echo "stopped"; exit 3; fi ;;
+  enable)  # explicit, user-initiated autostart (user unit shipped by the package)
+    systemctl --user enable --now "$UNIT" ;;
+  disable)
+    systemctl --user disable --now "$UNIT" ;;
+  pin|unpin|get|set|world-add|world-rm) exec "$LIB/bin/sd-settings" "$@" ;;
+  uninstall)
+    # Stop everything that could respawn FIRST, then remove the package.
+    systemctl --user disable --now "$UNIT" 2>&1 || true
+    "$0" stop || true
+    if pacman -Qi snapdock >/dev/null 2>&1; then
+      echo "Now run:  sudo pacman -Rns snapdock"; echo "(root is never taken silently)"
+    fi
+    echo "User settings kept at ~/.config/snapdock (delete manually if wanted)." ;;
+  card|state)   # talk to the running dock over quickshell ipc (local socket only)
+    c="$1"; shift; [ "$c" = state ] && exec quickshell ipc -p "$SHELL_DIR" call snapdock state
+    exec quickshell ipc -p "$SHELL_DIR" call snapdock card "$@" ;;
+  search)   # drive the dock's search (headless QA) / print rendered rows
+    shift; exec quickshell ipc -p "$SHELL_DIR" call snapdock search "$*" ;;
+  results) exec quickshell ipc -p "$SHELL_DIR" call snapdock results ;;
+  win)     # keyboard route: bind these in your own Hyprland config. Acts on the focused window of ANY program.
+    [ -n "${2:-}" ] || die "usage: snapdock win min|max|restore|togglemax|unminimize|left|right|top|bottom|tl|tr|bl|br|third1|third2|third3"
+    exec quickshell ipc -p "$SHELL_DIR" call snapdock winKey "$2" ;;
+  omarchy-widgets)   # opt-in, user-level: copy SnapDock's Omarchy bar widget(s) into ~/.config/omarchy/plugins, or remove them. No root, no network, nothing runs.
+    src="$LIB/omarchy-plugins"; dst="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/plugins"
+    case "${2:-}" in
+      install)
+        [ -d "$src" ] || die "this build ships no Omarchy widgets"
+        mkdir -p "$dst"; chmod 700 "$dst" 2>/dev/null || true
+        for d in "$src"/*/; do
+          n=$(basename "$d"); case "$n" in kernlux.snapdock-*) ;; *) continue ;; esac
+          [ -e "$dst/$n" ] && [ ! -f "$dst/$n/.installed-by-snapdock" ] && { echo "skipped $n: a folder with that name is already there and is not ours"; continue; }
+          rm -rf "$dst/$n.new"; cp -r "$d" "$dst/$n.new" && touch "$dst/$n.new/.installed-by-snapdock" && { rm -rf "$dst/$n"; mv "$dst/$n.new" "$dst/$n"; echo "installed $n"; }
+        done
+        echo "Put it on your Omarchy bar with:  omarchy bar put kernlux.snapdock-windows --section right" ;;
+      remove)
+        for d in "$dst"/kernlux.snapdock-*/; do [ -f "$d/.installed-by-snapdock" ] && { rm -rf "$d"; echo "removed $(basename "$d")"; }; done
+        echo "If it is still on your bar: omarchy bar remove kernlux.snapdock-windows" ;;
+      *) die "usage: snapdock omarchy-widgets install|remove" ;;
+    esac ;;
+  find)     # CLI search without the dock: sd-search all (local unless searchAi is on)
+    shift; exec "$LIB/bin/sd-search" all "$@" ;;
+  version) cat "$LIB/VERSION" ;;
+  migrate)  # repair legacy snapdock-web-*.desktop launchers (runs automatically at dock start)
+    desktop_migrate; echo "migrate: done (details in $LOG)" ;;
+  *) echo "usage: snapdock run|start|stop|status|enable|disable|search Q|results|win ACTION|omarchy-widgets install|remove|find Q|pin ID|unpin ID|migrate|uninstall|version" >&2; exit 64 ;;
+esac

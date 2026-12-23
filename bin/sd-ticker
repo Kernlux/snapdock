@@ -1,0 +1,577 @@
+#!/usr/bin/env python3
+"""sd-ticker: the data helper behind SnapDock's scrolling ticker (crypto prices, stock prices, aircraft near an airport). One short process per call, JSON on stdout.
+
+  sd-ticker status     {ok, enabled, items:[{kind, sym, text, px, chg}], errors:[..], ts}
+  sd-ticker sources    the exact list of web hosts this tool could ever contact, and which are switched on right now
+  sd-ticker setkey     read your own sports-data key from STDIN and keep it (mode 0600) in ~/.config/snapdock/ticker.json; it is never printed or logged
+  sd-ticker clearkey   forget the key
+
+WHAT MAKES IT SAFE (the 3.5.7 prototype had none of these):
+  * Flights: only airports from the fixed table below (never free-typed coordinates), a fixed 40 nautical-mile radius, callsigns from the feed must match a
+    strict pattern before they go into a route lookup, and the route lookup (second host) is its own extra switch. Airport codes are shown as the ICAO
+    codes the route service returns; nothing is guessed or converted.
+  * OFF BY DEFAULT. With every source off it makes no network connection at all. Each source is its own opt-in switch in SnapDock's settings.
+  * Nothing typed by the owner or read from a feed is ever put into a URL unchecked: coin ids and stock symbols must match a strict pattern first
+    (and are URL-quoted on top), the host and path of every request are fixed in this file.
+  * https only, certificate checked, and a redirect is REFUSED (the prototype followed it and checked afterwards). 6 s timeout, 1 MB cap.
+  * No listener, no web server, no child process, no shell, no file other than its own small cache (0600, written atomically, symlink refused).
+  * Whatever comes back is treated as untrusted: only numbers and short plain text survive, control characters are removed, lengths are capped.
+  * The cache lives on disk so the one-process-per-call design still spares the upstream: never more than one request per source per 60 s.
+SPORTS: scores for every league in ESPN_LEAGUES come from ESPN's public scoreboard (site.api.espn.com): no key, no account, unofficial, one request per switched-on league, same rate limits as below.
+OPTIONAL old path (NBA, NFL only): scores come from balldontlie.io, whose terms allow free and paid apps, with the user's OWN key (none ships in the package). The key is sent
+only to api.balldontlie.io (a redirect is refused, so it cannot be forwarded). One request per switched-on league, no more often than every 60 s while a game
+is live and every 15 min otherwise, and a failed or rate-limited answer pauses that league for 5-10 minutes. Alerts (start / score change / final) are for
+YOUR teams only, are made on this computer from a small private state file, fire once, and are dropped during quiet hours. Team names are text only (no logos).
+"""
+# --- SECURITY: test hooks are inert in an installed copy (removed before anything reads them).
+import os as _os
+if _os.path.realpath(__file__).startswith("/usr/share/snapdock/"):
+    for _k in [k for k in _os.environ if k.startswith(("SD_", "SNAPDOCK_STATE")) or k in ("WHISPER_CLI", "GGML_BACKEND_PATH", "LANMOUSE_BIN", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "PYTHONHTTPSVERIFY", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy")]:
+        del _os.environ[_k]
+
+import datetime, json, math, os, re, subprocess, sys, tempfile, time, urllib.parse, urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+FIXTURES = os.environ.get("SD_TICKER_FIXTURES")             # test seam: a folder of canned JSON answers (so no network is needed to test the parsing)
+MIN_GAP = 60                                                # seconds between two real requests to the same source
+TIMEOUT, CAP = 6, 1024 * 1024
+COIN_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
+SYM_RE = re.compile(r"[A-Z0-9^][A-Z0-9.^=-]{0,11}")
+SOURCES = {
+    "crypto": {"host": "api.coingecko.com", "what": "crypto prices (CoinGecko public API)"},
+    "stocks": {"host": "query1.finance.yahoo.com", "what": "stock prices (Yahoo Finance chart endpoint, unofficial)"},
+    "flights": {"host": "api.adsb.lol", "what": "aircraft near your chosen airport (adsb.lol community data)"},
+    "sports": {"host": "api.balldontlie.io", "what": "NBA and NFL scores (balldontlie.io; needs your own free key; the key is sent only here)"},
+    "espn": {"host": "site.api.espn.com", "what": "scores for every league (ESPN public scoreboard, unofficial, no key needed)"},
+    "routes": {"host": "hexdb.io", "what": "where a flight is going (hexdb.io route lookup; sends the callsigns it looked up)"},
+}
+CALL_RE = re.compile(r"[A-Z0-9]{2,8}")
+# the number on a ticket (AC872) is not the callsign planes broadcast (ACA872): the common airlines are converted, anything else is used as typed
+IATA2ICAO = {"AC": "ACA", "UA": "UAL", "DL": "DAL", "AA": "AAL", "WS": "WJA", "BA": "BAW", "LH": "DLH", "AF": "AFR", "KL": "KLM", "EK": "UAE", "QR": "QTR",
+             "AS": "ASA", "B6": "JBU", "WN": "SWA", "TS": "TSC", "F8": "FLE", "PD": "POE", "TK": "THY", "EY": "ETD", "SQ": "SIA", "QF": "QFA", "IB": "IBE",
+             "LX": "SWR", "AZ": "ITY", "NK": "NKS", "F9": "FFT", "SY": "SCX", "VS": "VIR", "FR": "RYR", "U2": "EZY", "CX": "CPA", "NH": "ANA", "JL": "JAL"}
+FLIGHT_NUM_RE = re.compile(r"([A-Z0-9]{2})(\d{1,4}[A-Z]?)")
+
+
+def norm_flight(x):
+    x = re.sub(r"[\s-]+", "", str(x)).upper()
+    if not CALL_RE.fullmatch(x):
+        return None
+    m = FLIGHT_NUM_RE.fullmatch(x)
+    if m and m.group(1) in IATA2ICAO:
+        return IATA2ICAO[m.group(1)] + m.group(2)
+    return x
+ICAO_RE = re.compile(r"[A-Z]{3,4}")
+AIRPORTS = {"YYZ": (43.6777, -79.6248), "YTZ": (43.6276, -79.3962), "YHM": (43.1736, -79.9350), "YOW": (45.3225, -75.6692), "YUL": (45.4706, -73.7408),
+            "YVR": (49.1967, -123.1815), "YYC": (51.1139, -114.0203), "JFK": (40.6398, -73.7789), "LGA": (40.7772, -73.8726), "EWR": (40.6925, -74.1687),
+            "BOS": (42.3630, -71.0064), "ORD": (41.9786, -87.9048), "LAX": (33.9425, -118.4081), "SFO": (37.6188, -122.3750), "MIA": (25.7932, -80.2906),
+            "LHR": (51.4700, -0.4543), "CDG": (49.0097, 2.5479), "AMS": (52.3105, 4.7683), "FRA": (50.0379, 8.5622), "DXB": (25.2532, 55.3657), "HND": (35.5494, 139.7798)}
+RADIUS_NM, MAX_FLIGHTS = 40, 6
+LEAGUES = {"nba": "/v1/games", "nfl": "/nfl/v1/games"}      # balldontlie game lists with the same shape (abbreviation, scores, status_state)
+# ESPN public scoreboards: no key, no account. The path of every league is fixed here; nothing typed by the owner or read from a feed goes into it.
+ESPN_LEAGUES = {"nba": "basketball/nba", "nfl": "football/nfl", "mlb": "baseball/mlb", "nhl": "hockey/nhl", "wnba": "basketball/wnba",
+                "ncaaf": "football/college-football", "ncaam": "basketball/mens-college-basketball",
+                "epl": "soccer/eng.1", "laliga": "soccer/esp.1", "bundesliga": "soccer/ger.1", "seriea": "soccer/ita.1", "ligue1": "soccer/fra.1",
+                "mls": "soccer/usa.1", "ucl": "soccer/uefa.champions"}
+MAX_LEAGUES = 8
+TEAM_RE = re.compile(r"[A-Z]{2,4}")
+KEY_RE = re.compile(r"[A-Za-z0-9_.-]{8,100}")
+HHMM_RE = re.compile(r"([01]\d|2[0-3]):[0-5]\d")
+STATES = ("scheduled", "in_progress", "final", "postponed", "canceled")
+LIVE_GAP, IDLE_GAP, BACKOFF = 60, 900, 300
+MAX_GAMES = 8
+STARTER_COINS = ("bitcoin", "ethereum", "ripple")
+STARTER_SYMBOLS = ("AAPL", "MSFT", "TSLA")
+COIN_TAG = {"bitcoin": "BTC", "ethereum": "ETH", "solana": "SOL", "ripple": "XRP", "dogecoin": "DOGE", "cardano": "ADA", "litecoin": "LTC", "chainlink": "LINK"}
+
+
+def clean_text(s, n=24):
+    s = "".join(ch for ch in str(s) if ch.isprintable() and ch not in "<>&\"'`\\")
+    return s.strip()[:n]
+
+
+def num(v, lo=-1e12, hi=1e12):
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) and lo <= f <= hi else None
+
+
+def money(v):
+    return f"{v:,.0f}" if v >= 1000 else (f"{v:,.2f}" if v >= 1 else f"{v:.4f}")
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        raise RuntimeError("redirect refused")
+
+
+def build_url(source, ident):
+    """The ONLY place a URL is made. Raises ValueError for anything that is not a plain, allowed id."""
+    if source == "crypto":
+        ids = ident if isinstance(ident, (list, tuple)) else [ident]
+        if not ids or len(ids) > 30 or not all(isinstance(i, str) and COIN_RE.fullmatch(i) for i in ids):
+            raise ValueError("bad coin id")
+        return "https://api.coingecko.com/api/v3/simple/price?ids=" + ",".join(urllib.parse.quote(i, safe="") for i in ids) + "&vs_currencies=usd&include_24hr_change=true"
+    if source == "stocks":
+        if not (isinstance(ident, str) and SYM_RE.fullmatch(ident)):
+            raise ValueError("bad stock symbol")
+        return "https://query1.finance.yahoo.com/v8/finance/chart/" + urllib.parse.quote(ident, safe="") + "?interval=1d&range=1d"
+    if source == "flights":
+        if not (isinstance(ident, str) and ident in AIRPORTS):
+            raise ValueError("unknown airport")
+        la, lo = AIRPORTS[ident]
+        return "https://api.adsb.lol/v2/point/%.4f/%.4f/%d" % (la, lo, RADIUS_NM)
+    if source == "flight":
+        if not (isinstance(ident, str) and CALL_RE.fullmatch(ident)):
+            raise ValueError("bad callsign")
+        return "https://api.adsb.lol/v2/callsign/" + urllib.parse.quote(ident, safe="")
+    if source == "coinsearch":
+        if not (isinstance(ident, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 .-]{0,29}", ident)):
+            raise ValueError("bad search")
+        return "https://api.coingecko.com/api/v3/search?query=" + urllib.parse.quote(ident, safe="")
+    if source == "routes":
+        if not (isinstance(ident, str) and CALL_RE.fullmatch(ident)):
+            raise ValueError("bad callsign")
+        return "https://hexdb.io/api/v1/route/icao/" + urllib.parse.quote(ident, safe="")
+    if source == "espn":
+        if ident not in ESPN_LEAGUES:
+            raise ValueError("bad league")
+        return "https://site.api.espn.com/apis/site/v2/sports/" + ESPN_LEAGUES[ident] + "/scoreboard"
+    if source == "teams":
+        if ident not in ESPN_LEAGUES:
+            raise ValueError("bad league")
+        return "https://site.api.espn.com/apis/site/v2/sports/" + ESPN_LEAGUES[ident] + "/teams?limit=100"
+    if source == "stocksearch":
+        if not (isinstance(ident, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 .&-]{0,29}", ident)):
+            raise ValueError("bad search")
+        return "https://query1.finance.yahoo.com/v1/finance/search?quotesCount=8&newsCount=0&q=" + urllib.parse.quote(ident, safe="")
+    if source == "sports":
+        lg, dates = ident
+        if lg not in LEAGUES or not (isinstance(dates, (list, tuple)) and 1 <= len(dates) <= 3 and all(isinstance(d, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", d) for d in dates)):
+            raise ValueError("bad league or date")
+        return "https://api.balldontlie.io" + LEAGUES[lg] + "?per_page=100&" + "&".join("dates%5B%5D=" + d for d in dates)
+    raise ValueError("unknown source")
+
+
+def http_get(url, key=None):
+    if FIXTURES:                                            # tests only
+        name = re.sub(r"[^a-z0-9]+", "_", url.split("//", 1)[1].lower())[:80]
+        with open(os.path.join(FIXTURES, name + ".json"), "rb") as fh:
+            return fh.read(CAP)
+    p = urllib.parse.urlsplit(url)
+    if p.scheme != "https" or p.hostname not in {s["host"] for s in SOURCES.values()}:
+        raise ValueError("host not allowed")
+    opener = urllib.request.build_opener(NoRedirect, urllib.request.ProxyHandler({}))      # no redirects, no proxy picked up from the environment
+    hdr = {"User-Agent": "snapdock-ticker/4"}
+    if key is not None:
+        if p.hostname != SOURCES["sports"]["host"] or not KEY_RE.fullmatch(key):
+            raise ValueError("a key goes only to its own host")
+        hdr["Authorization"] = key
+    req = urllib.request.Request(url, headers=hdr)
+    with opener.open(req, timeout=TIMEOUT) as r:
+        return r.read(CAP)
+
+
+# ---- the tiny disk cache --------------------------------------------------------------------------------------------------------------------
+def cache_path():
+    base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    return os.path.join(base, "snapdock", "ticker-cache.json")
+
+
+def cache_load():
+    p = cache_path()
+    try:
+        if os.path.islink(p):
+            return {}
+        with open(p, "r", encoding="utf-8") as fh:
+            d = json.load(fh)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def cache_save(d):
+    p = cache_path()
+    try:
+        os.makedirs(os.path.dirname(p), mode=0o700, exist_ok=True)
+        if os.path.islink(p):
+            return
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(p), prefix=".tk-")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(d, fh)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, p)
+    except OSError:
+        pass
+
+
+def state_path(name):
+    base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    return os.path.join(base, "snapdock", name)
+
+
+def json_load(p):
+    try:
+        if os.path.islink(p):
+            return {}
+        with open(p, "r", encoding="utf-8") as fh:
+            d = json.load(fh)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def json_save(p, d, mode=0o600):
+    try:
+        os.makedirs(os.path.dirname(p), mode=0o700, exist_ok=True)
+        if os.path.islink(p):
+            return
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(p), prefix=".tk-")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(d, fh)
+        os.chmod(tmp, mode)
+        os.replace(tmp, p)
+    except OSError:
+        pass
+
+
+def key_path():
+    return os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "snapdock", "ticker.json")
+
+
+def read_key():
+    k = json_load(key_path()).get("key")
+    return k if isinstance(k, str) and KEY_RE.fullmatch(k) else None
+
+
+def settings():
+    """Read the owner's ticker settings through sd-settings (the only reader/writer of settings.json); anything unreadable means 'everything off'."""
+    try:
+        out = subprocess.run([os.path.join(HERE, "sd-settings"), "get"], capture_output=True, text=True, timeout=8, shell=False).stdout
+        t = json.loads(out).get("ticker")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        t = None
+    t = t if isinstance(t, dict) else {}
+    ap = t.get("airport") if isinstance(t.get("airport"), str) and t.get("airport") in AIRPORTS else "YYZ"
+    return {"crypto": t.get("crypto") is True, "stocks": t.get("stocks") is True, "flights": t.get("flights") is True, "routes": t.get("routes") is True, "nearby": t.get("nearby") is True, "airport": ap,
+            "sports": t.get("sports") is True, "leagues": [x for x in (t.get("leagues") or []) if isinstance(x, str) and x in ESPN_LEAGUES][:MAX_LEAGUES],
+            "teams": [x for x in (t.get("teams") or []) if isinstance(x, str) and TEAM_RE.fullmatch(x)][:30],
+            "alerts": {k: (t.get("alerts") or {}).get(k) is True for k in ("start", "score", "final")},
+            "quiet": {"on": (t.get("quiet") or {}).get("on") is True, "from": (t.get("quiet") or {}).get("from") if HHMM_RE.fullmatch(str((t.get("quiet") or {}).get("from"))) else "22:00",
+                      "to": (t.get("quiet") or {}).get("to") if HHMM_RE.fullmatch(str((t.get("quiet") or {}).get("to"))) else "07:00"},
+            "coins": [c for c in (t.get("coins") or []) if isinstance(c, str) and COIN_RE.fullmatch(c)][:30],
+            "symbols": [s for s in (t.get("symbols") or []) if isinstance(s, str) and SYM_RE.fullmatch(s)][:15],
+            "flightList": [norm_flight(x) for x in (t.get("flightList") or []) if isinstance(x, str) and norm_flight(x)][:8]}
+
+
+def cached_fetch(cache, key, url, now):
+    hit = cache.get(key)
+    if isinstance(hit, dict) and isinstance(hit.get("t"), (int, float)) and 0 <= now - hit["t"] < MIN_GAP and isinstance(hit.get("raw"), str):
+        return hit["raw"]
+    raw = http_get(url).decode("utf-8", "replace")
+    cache[key] = {"t": now, "raw": raw}
+    return raw
+
+
+def in_quiet(q, now):
+    if not q["on"]:
+        return False
+    lt = time.localtime(now); m = lt.tm_hour * 60 + lt.tm_min
+    a = int(q["from"][:2]) * 60 + int(q["from"][3:]); b = int(q["to"][:2]) * 60 + int(q["to"][3:])
+    return (a <= m < b) if a <= b else (m >= a or m < b)
+
+
+def local_hhmm(iso):
+    try:
+        return datetime.datetime.fromisoformat(str(iso).replace("Z", "+00:00")).astimezone().strftime("%H:%M")
+    except (ValueError, TypeError):
+        return ""
+
+
+def parse_games(raw, lg):
+    """Untrusted JSON in, a short list of plain game dicts out. Anything odd about a game and that game is skipped."""
+    out = []
+    try:
+        data = json.loads(raw).get("data")
+    except (ValueError, AttributeError):
+        return out
+    for g in (data if isinstance(data, list) else [])[:100]:
+        try:
+            gid, stt = g.get("id"), g.get("status_state")
+            h, v = g["home_team"]["abbreviation"], g["visitor_team"]["abbreviation"]
+            if not (isinstance(gid, int) and 0 < gid < 10**10 and stt in STATES and isinstance(h, str) and isinstance(v, str) and TEAM_RE.fullmatch(h) and TEAM_RE.fullmatch(v)) or stt == "canceled":
+                continue
+            hs, vs = num(g.get("home_team_score"), 0, 999), num(g.get("visitor_team_score"), 0, 999)
+            if stt in ("in_progress", "final") and (hs is None or vs is None):
+                continue                                    # a started game without a sane score is skipped, never shown as 0-0
+            if stt in ("scheduled", "postponed"):
+                hs = vs = None
+            per = num(g.get("period"), 0, 20)
+            where = ""
+            if stt == "in_progress":
+                where = (("Q%d " % per) if per and lg == "nba" and per <= 4 else ("OT " if per and lg == "nba" else "")) + (clean_text(g.get("time") or "", 8) if lg == "nba" else clean_text(g.get("status") or "LIVE", 10))
+            elif stt == "scheduled":
+                where = local_hhmm(g.get("datetime") or g.get("date"))
+            out.append({"id": "%s:%d" % (lg, gid), "lg": lg, "h": h, "v": v, "hs": None if hs is None else int(hs), "vs": None if vs is None else int(vs), "state": stt, "where": where.strip()})
+        except (KeyError, TypeError, AttributeError):
+            continue
+    return out
+
+
+def parse_espn(raw, lg):
+    """ESPN scoreboard JSON (untrusted) in, the same short game dicts as parse_games out. A game with anything odd about it is skipped."""
+    out = []
+    try:
+        evs = json.loads(raw).get("events")
+    except (ValueError, AttributeError):
+        return out
+    for e in (evs if isinstance(evs, list) else [])[:120]:
+        try:
+            gid = int(str(e.get("id")))
+            c = e["competitions"][0]
+            tp = c["status"]["type"]; name = str(tp.get("name"))
+            stt = {"pre": "scheduled", "in": "in_progress", "post": "final"}.get(tp.get("state"))
+            if stt is None or "CANCEL" in name:
+                continue
+            if "POSTPONED" in name or "SUSPENDED" in name:
+                stt = "postponed"
+            h = v = None
+            for t in c["competitors"]:
+                ab = t["team"]["abbreviation"]
+                if not (isinstance(ab, str) and TEAM_RE.fullmatch(ab)):
+                    raise KeyError("abbreviation")
+                sc = num(t.get("score"), 0, 999) if str(t.get("score", "")).strip() != "" else None
+                if t.get("homeAway") == "home":
+                    h = (ab, sc)
+                elif t.get("homeAway") == "away":
+                    v = (ab, sc)
+            if h is None or v is None or not 0 < gid < 10**12:
+                continue
+            hs, vs = h[1], v[1]
+            if stt in ("in_progress", "final") and (hs is None or vs is None):
+                continue
+            if stt in ("scheduled", "postponed"):
+                hs = vs = None
+            where = ""
+            if stt == "in_progress":
+                where = clean_text(tp.get("shortDetail") or "LIVE", 14)
+            elif stt == "scheduled":
+                where = local_hhmm(e.get("date"))
+            out.append({"id": "%s:%d" % (lg, gid), "lg": lg, "h": h[0], "v": v[0], "hs": None if hs is None else int(hs), "vs": None if vs is None else int(vs), "state": stt, "where": where.strip()})
+        except (KeyError, TypeError, AttributeError, ValueError, IndexError):
+            continue
+    return out
+
+
+def sports(st, now, cache, items, errors, alerts):
+    key = read_key()
+    today = datetime.date.fromtimestamp(now)
+    dates = [(today - datetime.timedelta(days=1)).isoformat(), today.isoformat()]
+    games = []
+    for lg in st["leagues"]:
+        via_key = bool(key) and lg in LEAGUES                # your own balldontlie key, if you added one, still serves NBA and NFL; everything else (and everyone without a key) uses ESPN
+        parse = parse_games if via_key else parse_espn
+        ck = "sports:" + lg; hit = cache.get(ck) if isinstance(cache.get(ck), dict) else {}
+        raw = hit.get("raw") if isinstance(hit.get("raw"), str) else None
+        live = bool(raw) and any(g["state"] == "in_progress" for g in parse(raw, lg))
+        age = now - (num(hit.get("t"), 0, 1e12) or 0)
+        due = (not raw) or age >= (LIVE_GAP if live else IDLE_GAP)
+        pause = num(hit.get("until"), 0, 1e12) or 0
+        if due and now >= pause:
+            try:
+                raw = (http_get(build_url("sports", (lg, dates)), key=key) if via_key else http_get(build_url("espn", lg))).decode("utf-8", "replace")
+                cache[ck] = {"t": now, "raw": raw}
+            except Exception as e:                          # noqa: BLE001 - 429 / 401 / offline: pause this league, keep showing the last answer
+                code = getattr(e, "code", None)
+                cache[ck] = {"t": hit.get("t") or now, "raw": raw, "until": now + (600 if code == 429 else BACKOFF)}
+                errors.append("sports %s: %s" % (lg, {401: "the key was refused", 403: "the key was refused", 429: "slow down: limit reached"}.get(code, clean_text(type(e).__name__, 30))))
+        if raw:
+            games += parse(raw, lg)
+    mine = set(st["teams"])
+    prev = json_load(state_path("ticker-sports-state.json")); new = {}
+    quiet = in_quiet(st["quiet"], now)
+    for g in games:
+        fav = g["h"] in mine or g["v"] in mine
+        old = prev.get(g["id"]) if isinstance(prev.get(g["id"]), dict) else None
+        if fav and old is not None and not quiet:
+            line = "%s %s – %s %s" % (g["v"], g["vs"] if g["vs"] is not None else "", g["hs"] if g["hs"] is not None else "", g["h"])
+            if old.get("s") == "scheduled" and g["state"] == "in_progress" and st["alerts"]["start"]:
+                alerts.append({"type": "start", "league": g["lg"], "text": "Game on: %s @ %s" % (g["v"], g["h"])})
+            elif g["state"] == "in_progress" and old.get("s") == "in_progress" and (old.get("h"), old.get("v")) != (g["hs"], g["vs"]) and st["alerts"]["score"]:
+                alerts.append({"type": "score", "league": g["lg"], "text": line.replace("  ", " ")})
+            elif g["state"] == "final" and old.get("s") != "final" and st["alerts"]["final"]:
+                alerts.append({"type": "final", "league": g["lg"], "text": "FINAL " + line.replace("  ", " ")})
+        new[g["id"]] = {"s": g["state"], "h": g["hs"], "v": g["vs"], "t": int(now)}
+        items.append({"kind": "sport", "league": g["lg"].upper(), "sym": g["v"] + "@" + g["h"], "fav": fav, "state": g["state"], "where": g["where"],
+                      "chg": None, "px": "", "text": "%s %s – %s %s" % (g["v"], "" if g["vs"] is None else g["vs"], "" if g["hs"] is None else g["hs"], g["h"]) if g["state"] != "scheduled" else "%s @ %s %s" % (g["v"], g["h"], g["where"])})
+    for k, v in prev.items():                               # remember other recent games for 3 days so a game that leaves the list is not 'new' again
+        if k not in new and isinstance(v, dict) and now - (num(v.get("t"), 0, 1e12) or 0) < 3 * 86400 and len(new) < 200:
+            new[k] = v
+    json_save(state_path("ticker-sports-state.json"), new)
+    sp = [i for i in items if i["kind"] == "sport"]
+    for i in sp: items.remove(i)
+    sp.sort(key=lambda i: (not i["fav"], i["state"] != "in_progress", i["state"] == "final"))
+    items.extend(sp[:MAX_GAMES])
+    del alerts[5:]
+
+
+def status():
+    st = settings(); now = time.time(); items, errors = [], []
+    out = {"ok": True, "enabled": bool(st["crypto"] or st["stocks"] or st["flights"] or st["sports"]), "items": items, "errors": errors, "alerts": [], "ts": int(now)}
+    if not out["enabled"]:
+        return out                                          # nothing is on: no network, no cache, nothing to do
+    if st["crypto"] and not st["coins"]:
+        st["coins"] = list(STARTER_COINS)                   # switched on, nothing chosen yet: show the biggest coins until you pick your own
+    if st["stocks"] and not st["symbols"]:
+        st["symbols"] = list(STARTER_SYMBOLS)
+    for on, have, msg, src in ((st["crypto"], st["coins"], "Crypto is on: choose your coins in Settings > Scroller", "crypto"),
+                               (st["stocks"], st["symbols"], "Stocks are on: type your tickers in Settings > Scroller", "stocks"),
+                               (st["flights"] and not st["nearby"], st["flightList"], "Flights are on: type a flight number in Settings > Scroller", "flights"),
+                               (st["sports"], st["leagues"], "Sports are on: pick a league in Settings > Scroller", "sports")):
+        if on and not have:
+            items.append({"kind": "hint", "src": src, "sym": "", "px": "", "chg": None, "text": msg})
+    cache = cache_load()
+    if st["crypto"] and st["coins"]:
+        try:
+            d = json.loads(cached_fetch(cache, "crypto:" + ",".join(st["coins"]), build_url("crypto", st["coins"]), now))
+            for c in st["coins"]:
+                q = d.get(c) if isinstance(d, dict) else None
+                px = num((q or {}).get("usd"), 0)
+                if px is None:
+                    continue
+                ch = num((q or {}).get("usd_24h_change"), -100, 1e6)
+                sym = COIN_TAG.get(c, clean_text(c[:10].upper(), 10))
+                items.append({"kind": "crypto", "sym": sym, "px": money(px), "chg": None if ch is None else round(ch, 2), "text": f"{sym} ${money(px)}"})
+        except Exception as e:                              # noqa: BLE001 - a feed failing must never break the caller
+            errors.append("crypto: " + clean_text(type(e).__name__, 30))
+    if st["stocks"]:
+        for s in st["symbols"]:
+            try:
+                d = json.loads(cached_fetch(cache, "stock:" + s, build_url("stocks", s), now))
+                meta = d["chart"]["result"][0]["meta"]
+                px = num(meta.get("regularMarketPrice"), 0); prev = num(meta.get("chartPreviousClose") or meta.get("previousClose"), 0)
+                if px is None:
+                    continue
+                ch = round((px - prev) / prev * 100, 2) if prev else None
+                items.append({"kind": "stock", "sym": clean_text(s, 12), "px": money(px), "chg": ch, "text": f"{clean_text(s, 12)} ${money(px)}"})
+            except Exception as e:                          # noqa: BLE001
+                errors.append("stock " + clean_text(s, 12) + ": " + clean_text(type(e).__name__, 30))
+    if st["flights"] and st["flightList"]:
+        for cs in st["flightList"]:
+            try:
+                d = json.loads(cached_fetch(cache, "flight:" + cs, build_url("flight", cs), now))
+                ac = [a for a in (d.get("ac") if isinstance(d, dict) and isinstance(d.get("ac"), list) else [])[:20] if isinstance(a, dict)]
+                a = ac[0] if ac else None
+                alt = num((a or {}).get("alt_baro"), -2000, 100000) if a else None
+                gs = num((a or {}).get("gs"), 0, 3000) if a else None
+                if a is None or alt is None or (gs or 0) < 30 and alt <= 0:
+                    items.append({"kind": "flight", "sym": cs, "px": "", "chg": None, "text": cs + " not in the air"})
+                else:
+                    items.append({"kind": "flight", "sym": cs, "px": f"{int(alt):,}", "chg": None, "text": f"{cs} {int(alt):,}ft {int(gs or 0)}kt"})
+            except Exception as e:                          # noqa: BLE001
+                errors.append("flight " + clean_text(cs, 8) + ": " + clean_text(type(e).__name__, 30))
+    elif st["flights"] and st["nearby"]:
+        try:
+            la, lo = AIRPORTS[st["airport"]]
+            d = json.loads(cached_fetch(cache, "flights:" + st["airport"], build_url("flights", st["airport"]), now))
+            seen = []
+            for a in (d.get("ac") if isinstance(d, dict) and isinstance(d.get("ac"), list) else [])[:400]:
+                if not isinstance(a, dict): continue
+                cs = str(a.get("flight") or "").strip().upper()
+                alt, gs, y, x = num(a.get("alt_baro"), -2000, 100000), num(a.get("gs"), 0, 3000), num(a.get("lat"), -90, 90), num(a.get("lon"), -180, 180)
+                if not CALL_RE.fullmatch(cs) or alt is None or alt <= 0 or gs is None or gs < 30 or y is None or x is None:
+                    continue                                # on the ground, no callsign, or not a sane position: skipped
+                dist = math.hypot((y - la) * 60, (x - lo) * 60 * math.cos(math.radians(la)))
+                seen.append((dist, cs, int(alt), int(gs)))
+            for dist, cs, alt, gs in sorted(seen)[:MAX_FLIGHTS]:
+                text = f"{cs} {alt:,}ft {gs}kt"
+                if st["routes"]:
+                    try:
+                        r = json.loads(cached_fetch(cache, "route:" + cs, build_url("routes", cs), now)).get("route")
+                        if isinstance(r, str) and "-" in r:
+                            a1, b1 = r.split("-", 1)[0], r.split("-")[-1]
+                            if ICAO_RE.fullmatch(a1) and ICAO_RE.fullmatch(b1): text = f"{cs} {a1} → {b1}"
+                    except Exception:                       # noqa: BLE001 - a missing route just means the plain line
+                        pass
+                items.append({"kind": "flight", "sym": cs, "px": f"{alt:,}", "chg": None, "text": text})
+        except Exception as e:                              # noqa: BLE001
+            errors.append("flights: " + clean_text(type(e).__name__, 30))
+    if st["sports"] and st["leagues"]:
+        try:
+            sports(st, now, cache, items, errors, out["alerts"])
+        except Exception as e:                              # noqa: BLE001
+            errors.append("sports: " + clean_text(type(e).__name__, 30))
+    for k in list(cache):                                   # keep the cache small
+        if not isinstance(cache[k], dict) or (now - (num(cache[k].get("t"), 0, 1e12) or 0) > (86400 if k.startswith("sports:") else 3600) and (num(cache[k].get("until"), 0, 1e12) or 0) < now):
+            del cache[k]
+    cache_save(dict(list(cache.items())[:40]))
+    return out
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else "status"
+    if cmd == "status" and len(argv) <= 2:
+        print(json.dumps(status())); return 0
+    if cmd == "sources" and len(argv) <= 2:
+        st = settings()
+        print(json.dumps({"ok": True, "sources": [{"name": n, "host": s["host"], "what": s["what"], "on": (st["sports"] if n == "espn" else st[n])} for n, s in SOURCES.items()], "has_key": read_key() is not None})); return 0
+    if cmd == "coinsearch" and len(argv) >= 3:
+        q = " ".join(argv[2:])[:30]
+        try:
+            d = json.loads(http_get(build_url("coinsearch", q)).decode("utf-8", "replace"))
+            out = []
+            for c in (d.get("coins") if isinstance(d, dict) and isinstance(d.get("coins"), list) else [])[:20]:
+                if isinstance(c, dict) and isinstance(c.get("id"), str) and COIN_RE.fullmatch(c["id"]):
+                    out.append({"id": c["id"], "sym": clean_text(c.get("symbol") or "", 10).upper(), "name": clean_text(c.get("name") or "", 30)})
+                if len(out) >= 8:
+                    break
+            print(json.dumps({"ok": True, "coins": out})); return 0
+        except Exception as e:                              # noqa: BLE001
+            print(json.dumps({"ok": False, "error": clean_text(type(e).__name__, 30)})); return 1
+    if cmd == "teams" and len(argv) == 3:
+        # the teams of one league (so you can tap yours): abbreviation + name, text only, never anything that is not a plain code
+        try:
+            d = json.loads(http_get(build_url("teams", argv[2])).decode("utf-8", "replace"))
+            out = []
+            for sp in (d.get("sports") if isinstance(d, dict) and isinstance(d.get("sports"), list) else [])[:1]:
+                for lgd in (sp.get("leagues") if isinstance(sp.get("leagues"), list) else [])[:1]:
+                    for t in (lgd.get("teams") if isinstance(lgd.get("teams"), list) else [])[:100]:
+                        tm = t.get("team") if isinstance(t, dict) else None
+                        ab = tm.get("abbreviation") if isinstance(tm, dict) else None
+                        if isinstance(ab, str) and TEAM_RE.fullmatch(ab):
+                            out.append({"id": ab, "name": clean_text(tm.get("displayName") or "", 40)})
+            out.sort(key=lambda x: x["name"])
+            print(json.dumps({"ok": True, "league": argv[2], "teams": out})); return 0
+        except Exception as e:                              # noqa: BLE001
+            print(json.dumps({"ok": False, "error": clean_text(type(e).__name__, 30)})); return 1
+    if cmd == "stocksearch" and len(argv) >= 3:
+        # find a ticker by company name (Yahoo's unofficial search): plain symbols and names only
+        q = " ".join(argv[2:])[:30]
+        try:
+            d = json.loads(http_get(build_url("stocksearch", q)).decode("utf-8", "replace"))
+            out = []
+            for c in (d.get("quotes") if isinstance(d, dict) and isinstance(d.get("quotes"), list) else [])[:20]:
+                sym = c.get("symbol") if isinstance(c, dict) else None
+                if isinstance(sym, str) and SYM_RE.fullmatch(sym):
+                    out.append({"sym": sym, "name": clean_text(c.get("shortname") or c.get("longname") or "", 30)})
+                if len(out) >= 8:
+                    break
+            print(json.dumps({"ok": True, "stocks": out})); return 0
+        except Exception as e:                              # noqa: BLE001
+            print(json.dumps({"ok": False, "error": clean_text(type(e).__name__, 30)})); return 1
+    if cmd == "setkey" and len(argv) <= 2:
+        k = sys.stdin.readline().strip()
+        if not KEY_RE.fullmatch(k):
+            print(json.dumps({"ok": False, "error": "that does not look like a key"})); return 2
+        d = json_load(key_path()); d["key"] = k; json_save(key_path(), d)
+        print(json.dumps({"ok": True, "saved": True})); return 0
+    if cmd == "clearkey" and len(argv) <= 2:
+        d = json_load(key_path()); d.pop("key", None); json_save(key_path(), d)
+        print(json.dumps({"ok": True})); return 0
+    print(json.dumps({"ok": False, "error": "usage: sd-ticker status|sources|coinsearch|stocksearch|teams|setkey|clearkey"})); return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

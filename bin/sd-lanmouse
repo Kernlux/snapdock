@@ -1,0 +1,565 @@
+#!/usr/bin/env python3
+"""sd-lanmouse: backend of the SnapDock "Share mouse & keyboard" card (Lan Mouse).
+
+A thin, validating wrapper around `lan-mouse cli`. Every command prints ONE JSON object on
+stdout (the fresh state, plus {"ok":..,"action":..}); failures print {"ok":false,"error":..}
+on stdout AND the message on stderr and exit non-zero.
+
+  sd-lanmouse status                      state: install / daemon / devices / fingerprint / autostart
+  sd-lanmouse on ID | off ID              activate / deactivate one device (and save the config)
+  sd-lanmouse move ID left|right|top|bottom
+  sd-lanmouse remove ID                   remove a device (its trusted key is kept; see `forget`)
+  sd-lanmouse release                     "take the mouse back": deactivate ALL devices (runtime only)
+  sd-lanmouse add NAME IP THEIR_FP [--port N] [--side S] [--on]
+                                          add-client + authorize-key (this side only) + save-config
+  sd-lanmouse authorize NAME FP | forget FP
+  sd-lanmouse autostart on|off            opt-in user systemd unit (only written on `on`)
+  sd-lanmouse myip IP                     which of OUR addresses reaches IP (for the other side's firewall line)
+  sd-lanmouse fingerprint                 this computer's lowercase SHA-256 certificate fingerprint
+
+Safety rules baked in (do not relax):
+  * never runs sudo; firewall / install commands are only PRINTED for the user
+  * never starts or stops the lan-mouse daemon (only the opt-in autostart unit is managed)
+  * never passes --enter-hook / --leave-hook (they run arbitrary commands)
+  * never prints the private key: only the CERTIFICATE block of lan-mouse.pem is read, in memory
+  * fingerprints are lower-cased + validated BEFORE authorize-key (the CLI accepts garbage silently)
+Env (tests only): LANMOUSE_BIN, XDG_RUNTIME_DIR (socket), XDG_CONFIG_HOME (config/cert/unit dir).
+"""
+# --- SECURITY: test hooks are inert in an installed copy. The environment variables below exist only so the test-suite can point this tool at a fake
+# server, a fake tool or a temp folder. In the INSTALLED package (/usr/share/snapdock) they are removed before anything reads them, so nothing that can
+# set the dock's environment (a poisoned environment.d file, a user unit) can redirect a request, swap a tool for another program or change what runs.
+import os as _os
+if _os.path.realpath(__file__).startswith("/usr/share/snapdock/"):
+    for _k in [k for k in _os.environ if k.startswith(("SD_", "SNAPDOCK_ALARMS_", "SNAPDOCK_STORE", "SNAPDOCK_STATE", "SNAPDOCK_CATALOG")) or k in ("WHISPER_CLI", "GGML_BACKEND_PATH", "LANMOUSE_BIN", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "PYTHONHTTPSVERIFY")]:
+        del _os.environ[_k]
+
+import base64, hashlib, ipaddress, json, os, re, shutil, socket, subprocess, sys, time
+
+SIDES = ("left", "right", "top", "bottom")
+DEFAULT_PORT = 4242
+UNIT = "snapdock-lanmouse.service"
+OTHER_UNIT = "lan-mouse.service"
+START_CMD = "lan-mouse --capture-backend layer-shell daemon"
+INSTALL_CMD = "sudo pacman -S lan-mouse"
+HOTKEY = "Ctrl+Shift+Super+Alt"
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$")
+FP_RE = re.compile(r"^(?:[0-9a-f]{2}:){31}[0-9a-f]{2}$")
+LIST_RE = re.compile(r"^id (\d+): (.*):(\d+) \((left|right|top|bottom)\) active: (true|false), ips: \{(.*)\}\s*$")
+
+
+class Fail(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- paths / binary
+def cfg_home():
+    return os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+
+
+def lm_dir():
+    return os.path.join(cfg_home(), "lan-mouse")
+
+
+def sock_path():
+    return os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/run/user/%d" % os.getuid(), "lan-mouse-socket.sock")
+
+
+def find_bin():
+    over = os.environ.get("LANMOUSE_BIN")
+    if over is not None:
+        return over if over and os.access(over, os.X_OK) else None
+    p = shutil.which("lan-mouse")
+    if p:
+        return p
+    p = os.path.expanduser("~/.local/bin/lan-mouse")
+    return p if os.access(p, os.X_OK) else None
+
+
+# ---------------------------------------------------------------- fingerprints
+def normalize_fp(s):
+    """Return the canonical lowercase aa:bb:... SHA-256 fingerprint or raise Fail.
+    Accepts upper/lower case, with or without colons, and openssl's 'sha256 Fingerprint=' prefix."""
+    t = (s or "").strip()
+    t = re.sub(r"^(?:sha-?256\s*)?fingerprint\s*[=:]\s*", "", t, flags=re.I).strip()
+    t = re.sub(r"\s+", "", t).lower()
+    if re.fullmatch(r"[0-9a-f]{64}", t):
+        t = ":".join(t[i:i + 2] for i in range(0, 64, 2))
+    if not FP_RE.match(t):
+        raise Fail("that does not look like a SHA-256 fingerprint (expected 32 hex pairs like aa:bb:cc:...)")
+    return t
+
+
+def cert_der_from_pem(pem_text):
+    """Only the CERTIFICATE block, in memory. The private key block is never touched."""
+    m = re.search(r"-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----", pem_text, re.S)
+    return (m.group(0), base64.b64decode("".join(m.group(1).split()))) if m else (None, None)
+
+
+def own_fingerprint():
+    """Lowercase SHA-256 fingerprint of THIS computer's public certificate, or None."""
+    path = os.path.join(lm_dir(), "lan-mouse.pem")
+    try:
+        with open(path, "r") as f:
+            block, der = cert_der_from_pem(f.read())
+    except OSError:
+        return None
+    if not block:
+        return None
+    fp = None
+    if shutil.which("openssl"):
+        try:
+            r = subprocess.run(["openssl", "x509", "-noout", "-fingerprint", "-sha256"], input=block,
+                               capture_output=True, text=True, timeout=5)
+            if r.returncode == 0 and "=" in r.stdout:
+                fp = normalize_fp(r.stdout.split("=", 1)[1])
+        except (OSError, subprocess.SubprocessError, Fail):
+            fp = None
+    if fp is None:   # same digest without openssl: sha256 over the DER bytes
+        h = hashlib.sha256(der).hexdigest()
+        fp = ":".join(h[i:i + 2] for i in range(0, 64, 2))
+    return fp
+
+
+# ---------------------------------------------------------------- lan-mouse access
+def run_cli(binp, *args):
+    """Run `lan-mouse cli ...`; stderr is returned to the caller, never swallowed."""
+    r = subprocess.run([binp, "cli", *args], capture_output=True, text=True, timeout=8)
+    if r.returncode != 0:
+        raise Fail("lan-mouse cli %s failed (exit %d): %s" % (args[0], r.returncode, (r.stderr or r.stdout).strip()[-300:]))
+    return r.stdout
+
+
+def daemon_up():
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(0.5)
+    try:
+        s.connect(sock_path())
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def read_socket(wait=0.6):
+    """Read-only peek at the daemon's initial state events (alive flag, port, capture status).
+    Sends nothing. Returns {} if anything is odd - the card then just has no connected light."""
+    out = {}
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(0.15)
+    try:
+        s.connect(sock_path())
+        buf, end = b"", time.time() + wait
+        while time.time() < end and not ("Enumerate" in out and "PublicKeyFingerprint" in out and "CaptureStatus" in out and "EmulationStatus" in out and "PortChanged" in out):
+            try:
+                d = s.recv(65536)
+            except socket.timeout:
+                continue
+            if not d:
+                break
+            buf += d
+            lines = buf.split(b"\n")
+            buf = lines.pop()
+            for ln in lines:
+                try:
+                    ev = json.loads(ln)
+                except ValueError:
+                    continue
+                if isinstance(ev, dict):
+                    out.update(ev)
+    except OSError:
+        pass
+    finally:
+        s.close()
+    return out
+
+
+def parse_list(text):
+    res = []
+    for ln in text.splitlines():
+        m = LIST_RE.match(ln.strip())
+        if m:
+            ips = [i.strip() for i in m.group(6).split(",") if i.strip()]
+            res.append({"id": int(m.group(1)), "host": m.group(2), "port": int(m.group(3)), "pos": m.group(4),
+                        "active": m.group(5) == "true", "ips": ips})
+    return res
+
+
+def list_clients(binp):
+    devs = parse_list(run_cli(binp, "list"))
+    alive = {}
+    try:
+        for h, _cfg, st in read_socket().get("Enumerate", []):
+            alive[int(h)] = bool(st.get("alive"))
+    except (TypeError, ValueError):
+        pass
+    for d in devs:
+        d["connected"] = alive.get(d["id"])      # None = unknown
+    return devs
+
+
+def find_dev(binp, ident):
+    try:
+        i = int(ident)
+    except (TypeError, ValueError):
+        raise Fail("device id must be a number")
+    for d in list_clients(binp):
+        if d["id"] == i:
+            return d
+    raise Fail("no shared device with id %d" % i)
+
+
+def save(binp):
+    run_cli(binp, "save-config")
+
+
+# ---------------------------------------------------------------- networking helpers
+def my_ip_towards(ip):
+    s = socket.socket(socket.AF_INET6 if ":" in ip else socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect((ip, 9))          # UDP connect sends nothing; it only picks the route
+        return s.getsockname()[0]
+    except OSError:
+        return None
+    finally:
+        s.close()
+
+
+def ufw_line(ip, port):
+    return "sudo ufw allow from %s to any port %d proto udp" % (ip, port)
+
+
+# ---------------------------------------------------------------- autostart (opt-in user unit)
+def unit_dir():
+    return os.path.join(cfg_home(), "systemd", "user")
+
+
+def unit_text(binp):
+    home = os.path.expanduser("~")
+    exe = binp or "%h/.local/bin/lan-mouse"
+    if exe.startswith(home + "/"):
+        exe = "%h/" + exe[len(home) + 1:]
+    return ("[Unit]\n"
+            "Description=Lan Mouse - share mouse and keyboard (started by SnapDock, opt-in)\n"
+            "After=graphical-session.target\n\n"
+            "[Service]\n"
+            "ExecStart=%s --capture-backend layer-shell daemon\n"
+            "Restart=on-failure\n"
+            "RestartSec=5\n"
+            "Environment=WAYLAND_DISPLAY=%s\n\n"
+            "[Install]\n"
+            "WantedBy=default.target\n") % (exe, os.environ.get("WAYLAND_DISPLAY") or "wayland-1")
+
+
+def wants_has(unit):
+    """Is `unit` enabled for this user? (symlink in any *.wants dir; no subprocess, cheap to poll)"""
+    d = unit_dir()
+    try:
+        for e in os.listdir(d):
+            if e.endswith(".wants") and os.path.lexists(os.path.join(d, e, unit)):
+                return True
+    except OSError:
+        pass
+    return False
+
+
+def settings_flag():
+    p = os.path.join(cfg_home(), "snapdock", "settings.json")
+    try:
+        with open(p) as f:
+            return bool((json.load(f).get("lanmouse.autostart")))
+    except (OSError, ValueError):
+        return False
+
+
+def autostart_state(binp):
+    other = wants_has(OTHER_UNIT)
+    ours = wants_has(UNIT) and os.path.exists(os.path.join(unit_dir(), UNIT))
+    return {"on": ours, "setting": settings_flag(), "unit_name": UNIT, "unit_path": os.path.join(unit_dir(), UNIT),
+            "unit_text": unit_text(binp), "other_unit": OTHER_UNIT if other else None,
+            "note": ("Starts at login through your own %s - nothing to switch on here." % OTHER_UNIT) if other else
+                    "Off by default. Turning it on writes the unit shown below to your user systemd folder; turning it off removes it. "
+                    "It never starts or stops a running Lan Mouse."}
+
+
+def systemctl(*args):
+    if not shutil.which("systemctl"):
+        raise Fail("systemctl not found")
+    r = subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True, timeout=20)
+    if r.returncode != 0:
+        raise Fail("systemctl --user %s failed: %s" % (" ".join(args), (r.stderr or r.stdout).strip()[-300:]))
+
+
+def mirror_setting(on):
+    sd = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sd-settings")
+    if os.access(sd, os.X_OK):
+        r = subprocess.run([sd, "set", "lanmouse.autostart", "true" if on else "false"], capture_output=True, text=True, timeout=10)
+        if r.returncode != 0:
+            print("sd-lanmouse: could not record lanmouse.autostart: %s" % r.stderr.strip(), file=sys.stderr)
+
+
+def do_autostart(binp, want):
+    if want not in ("on", "off"):
+        raise Fail("usage: autostart on|off")
+    if want == "on":
+        if not binp:
+            raise Fail("Lan Mouse is not installed")
+        if wants_has(OTHER_UNIT):
+            raise Fail("%s already starts Lan Mouse at login; a second unit would fight over port %d" % (OTHER_UNIT, DEFAULT_PORT))
+        os.makedirs(unit_dir(), exist_ok=True)
+        tmp = os.path.join(unit_dir(), "." + UNIT + ".tmp")
+        with open(tmp, "w") as f:
+            f.write(unit_text(binp))
+        os.replace(tmp, os.path.join(unit_dir(), UNIT))
+        systemctl("daemon-reload")
+        systemctl("enable", UNIT)           # enable only: never --now, a running daemon is left alone
+        mirror_setting(True)
+        return "autostart on (unit written and enabled; takes effect at next login)"
+    path = os.path.join(unit_dir(), UNIT)
+    if os.path.exists(path) or wants_has(UNIT):
+        try:
+            systemctl("disable", UNIT)
+        finally:
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+        systemctl("daemon-reload")
+    mirror_setting(False)
+    return "autostart off (unit removed; a running Lan Mouse was not stopped)"
+
+
+# ---------------------------------------------------------------- state
+def status():
+    binp = find_bin()
+    st = {"ok": True, "installed": bool(binp), "bin": binp, "install_cmd": INSTALL_CMD, "start_cmd": START_CMD,
+          "hotkey": HOTKEY, "hostname": re.sub(r"[^A-Za-z0-9._-]", "-", socket.gethostname())[:40] or "this-pc", "sides": list(SIDES), "has_wl_copy": bool(shutil.which("wl-copy")),
+          "vertical_offset": False,
+          "notes": ["Lan Mouse has no vertical-offset setting: the mouse crosses at the same height on the screen edge, "
+                    "so the boxes only mark which side a computer is on.",
+                    "Snapping is per computer: windows snap on the monitors of the computer they live on. "
+                    "Moving the mouse across is Lan Mouse's job."],
+          "daemon": {"running": False, "error": None}, "devices": [], "fingerprint": own_fingerprint(),
+          "authorized": {}, "port": DEFAULT_PORT, "capture": None, "emulation": None,
+          "autostart": autostart_state(binp)}
+    if not binp:
+        st["daemon"]["error"] = "Lan Mouse is not installed. Install it, then reopen this card:  " + INSTALL_CMD
+        return st
+    if not daemon_up():
+        st["daemon"]["error"] = ("Lan Mouse is not running (no control socket at %s). Start it from a terminal:  %s"
+                                 % (sock_path(), START_CMD))
+        return st
+    st["daemon"]["running"] = True
+    try:
+        st["devices"] = list_clients(binp)
+    except (Fail, subprocess.SubprocessError, OSError) as e:
+        st["daemon"]["error"] = "Lan Mouse is running but did not answer `cli list`: %s" % e
+        return st
+    ev = read_socket()
+    if isinstance(ev.get("AuthorizedUpdated"), dict):
+        st["authorized"] = ev["AuthorizedUpdated"]
+    if isinstance(ev.get("PortChanged"), list) and ev["PortChanged"] and isinstance(ev["PortChanged"][0], int):
+        st["port"] = ev["PortChanged"][0]
+    st["capture"], st["emulation"] = ev.get("CaptureStatus"), ev.get("EmulationStatus")
+    for d in st["devices"]:
+        ip = d["ips"][0] if d["ips"] else None
+        d["my_ip"] = my_ip_towards(ip) if ip else None
+        d["ufw"] = ufw_line(ip, st["port"]) if ip else None
+    return st
+
+
+def need_daemon(binp):
+    if not binp:
+        raise Fail("Lan Mouse is not installed (%s)" % INSTALL_CMD)
+    if not daemon_up():
+        raise Fail("Lan Mouse is not running. Start it from a terminal:  %s" % START_CMD)
+
+
+# ---------------------------------------------------------------- actions
+def act_set(binp, ident, on):
+    need_daemon(binp)
+    d = find_dev(binp, ident)
+    run_cli(binp, "activate" if on else "deactivate", str(d["id"]))
+    save(binp)
+    after = find_dev(binp, d["id"])
+    if after["active"] != on:
+        raise Fail("device %d did not switch %s" % (d["id"], "on" if on else "off"))
+    return "%s is %s" % (d["host"], "on" if on else "off")
+
+
+def act_move(binp, ident, side):
+    if side not in SIDES:
+        raise Fail("side must be one of: " + ", ".join(SIDES))
+    need_daemon(binp)
+    d = find_dev(binp, ident)
+    run_cli(binp, "set-position", str(d["id"]), side)
+    save(binp)
+    if find_dev(binp, d["id"])["pos"] != side:
+        raise Fail("device %d did not move to %s" % (d["id"], side))
+    return "%s moved to the %s" % (d["host"], side)
+
+
+def act_remove(binp, ident):
+    need_daemon(binp)
+    d = find_dev(binp, ident)
+    run_cli(binp, "remove-client", str(d["id"]))
+    save(binp)
+    if any(x["id"] == d["id"] for x in list_clients(binp)):
+        raise Fail("device %d is still listed after remove" % d["id"])
+    return "%s removed (its key is still trusted; use Forget key to revoke it)" % d["host"]
+
+
+def act_release(binp):
+    need_daemon(binp)
+    n = 0
+    for d in list_clients(binp):
+        if d["active"]:
+            run_cli(binp, "deactivate", str(d["id"]))
+            n += 1
+    # deliberately NOT saved: this is a temporary "mouse back", the saved on/off choices stay as they were
+    left = [d for d in list_clients(binp) if d["active"]]
+    if left:
+        raise Fail("could not deactivate: " + ", ".join(d["host"] for d in left))
+    return "mouse is back on this computer (%d device%s paused; flip the switches to share again)" % (n, "" if n == 1 else "s")
+
+
+def act_authorize(binp, name, fp):
+    need_daemon(binp)
+    if not NAME_RE.match(name or ""):
+        raise Fail("name may only contain letters, digits, . _ - (max 40)")
+    fp = normalize_fp(fp)
+    run_cli(binp, "authorize-key", name, fp)
+    save(binp)
+    return "trusted %s (%s)" % (name, fp[:11] + "...")
+
+
+def act_forget(binp, fp):
+    need_daemon(binp)
+    fp = normalize_fp(fp)
+    run_cli(binp, "remove-authorized-key", fp)
+    save(binp)
+    return "key %s no longer trusted" % (fp[:11] + "...")
+
+
+def act_add(binp, a):
+    pos, port, side, on = [], DEFAULT_PORT, "left", False
+    i = 0
+    while i < len(a):
+        if a[i] == "--port" and i + 1 < len(a):
+            port, i = a[i + 1], i + 2
+        elif a[i] == "--side" and i + 1 < len(a):
+            side, i = a[i + 1], i + 2
+        elif a[i] == "--on":
+            on, i = True, i + 1
+        elif a[i].startswith("--"):
+            raise Fail("unknown option " + a[i])           # in particular: no --enter-hook, ever
+        else:
+            pos.append(a[i]); i += 1
+    if len(pos) != 3:
+        raise Fail("usage: add NAME IP THEIR_FINGERPRINT [--port N] [--side S] [--on]")
+    name, ip, fp = pos
+    if not NAME_RE.match(name):
+        raise Fail("name may only contain letters, digits, . _ - (max 40)")
+    try:
+        ip = str(ipaddress.ip_address(ip.strip()))
+    except ValueError:
+        raise Fail("that is not a valid IP address")
+    try:
+        port = int(port)
+        assert 1 <= port <= 65535
+    except (ValueError, AssertionError):
+        raise Fail("port must be 1-65535")
+    if side not in SIDES:
+        raise Fail("side must be one of: " + ", ".join(SIDES))
+    fp = normalize_fp(fp)                                   # lowercase BEFORE authorize-key
+    need_daemon(binp)
+    before = list_clients(binp)
+    for d in before:
+        if ip in d["ips"] or d["host"].lower() == name.lower():
+            raise Fail("%s / %s is already shared as id %d" % (name, ip, d["id"]))
+    run_cli(binp, "add-client", "--hostname", name, "--ips", ip, "--port", str(port))
+    new = [d for d in list_clients(binp) if d["id"] not in {b["id"] for b in before}]
+    if len(new) != 1:
+        raise Fail("add-client did not create exactly one device (found %d new)" % len(new))
+    nid = new[0]["id"]
+    try:
+        run_cli(binp, "set-position", str(nid), side)
+        run_cli(binp, "authorize-key", name, fp)
+        if on:
+            run_cli(binp, "activate", str(nid))
+        save(binp)
+    except Fail:
+        run_cli(binp, "remove-client", str(nid))             # roll back only the entry we just created
+        raise
+    got = find_dev(binp, nid)
+    if got["pos"] != side or got["ips"] != [ip]:
+        raise Fail("device was added but its settings did not stick (%s)" % got)
+    return "added %s (%s) on the %s%s" % (name, ip, side, " and switched on" if on else "; flip its switch when the other computer is ready")
+
+
+def emit(st, action=None, ok=True, error=None):
+    st = dict(st)
+    st["ok"] = ok
+    if action:
+        st["action"] = action
+    if error:
+        st["error"] = error
+    print(json.dumps(st))
+
+
+def main(a):
+    if not a or a[0] in ("-h", "--help", "help"):
+        print(__doc__, file=sys.stderr)
+        return 64
+    cmd, args = a[0], a[1:]
+    try:
+        if cmd == "status":
+            emit(status()); return 0
+        if cmd == "fingerprint":
+            fp = own_fingerprint()
+            if not fp:
+                raise Fail("no certificate found in %s" % os.path.join(lm_dir(), "lan-mouse.pem"))
+            print(json.dumps({"ok": True, "fingerprint": fp})); return 0
+        if cmd == "myip" and len(args) == 1:
+            try:
+                ip = str(ipaddress.ip_address(args[0].strip()))
+            except ValueError:
+                raise Fail("that is not a valid IP address")
+            print(json.dumps({"ok": True, "ip": ip, "my_ip": my_ip_towards(ip)})); return 0
+        if cmd == "autostart":
+            msg = do_autostart(find_bin(), args[0] if args else "")
+        else:
+            binp = find_bin()
+            if cmd in ("on", "off") and len(args) == 1:
+                msg = act_set(binp, args[0], cmd == "on")
+            elif cmd == "move" and len(args) == 2:
+                msg = act_move(binp, args[0], args[1])
+            elif cmd == "remove" and len(args) == 1:
+                msg = act_remove(binp, args[0])
+            elif cmd == "release" and not args:
+                msg = act_release(binp)
+            elif cmd == "authorize" and len(args) == 2:
+                msg = act_authorize(binp, args[0], args[1])
+            elif cmd == "forget" and len(args) == 1:
+                msg = act_forget(binp, args[0])
+            elif cmd == "add":
+                msg = act_add(binp, args)
+            else:
+                raise Fail("bad usage: sd-lanmouse %s ..." % cmd)
+        emit(status(), action=msg)
+        return 0
+    except Fail as e:
+        print("sd-lanmouse: %s" % e, file=sys.stderr)
+        try:
+            emit(status(), ok=False, error=str(e))
+        except Exception:
+            print(json.dumps({"ok": False, "error": str(e)}))
+        return 1
+    except (subprocess.SubprocessError, OSError) as e:
+        print("sd-lanmouse: %s" % e, file=sys.stderr)
+        print(json.dumps({"ok": False, "error": str(e)}))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

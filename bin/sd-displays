@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""sd-displays: SnapDock's display panel engine (resolution, refresh rate, rotation, scale, position, mirror, remembered layout).
+
+  sd-displays list                       JSON {ok, monitors:[{name, key, desc, w, h, hz, x, y, scale, transform, mirror, disabled, modes:[{w,h,rates:[..]}]}]}
+  sd-displays apply NAME k=v [k=v ...]   k = mode (WxH@HZ) | pos (XxY) | scale (0.5-4) | transform (0-7) | mirror (SCREEN or none)
+                                         JSON {ok, reverted, why, previous:{..}, now:{..}}   Reads the result back; if the screen did not take it, the
+                                         old setting is put back. `previous` is what to apply again for "undo".
+  sd-displays save                       remember today's layout of every screen under its identity (make+model+serial), in settings key "displays"
+  sd-displays ensure                     put a remembered layout back where a screen has drifted from it (screens with nothing remembered are left alone)
+
+SAFETY (this tool changes what is on the owner's screen):
+  * It never writes any file under ~/.config/hypr and never loads anything into Hyprland. It only asks the running compositor, through
+    `hyprctl eval hl.monitor({...})`, to change one screen live; the saved layout lives in SnapDock's own settings.
+  * Nothing typed into this tool reaches the compositor as text: every value is parsed into a number or checked against what the compositor
+    itself reports (screen names, modes) and the one line sent is built from those checked values only.
+  * A change the screen does not take is undone, so a bad mode cannot leave a black screen. The panel adds a 15-second "keep this?" on top.
+"""
+# --- SECURITY: test hooks are inert in an installed copy (they are removed before anything reads them).
+import os as _os
+if _os.path.realpath(__file__).startswith("/usr/share/snapdock/"):
+    for _k in [k for k in _os.environ if k.startswith(("SD_", "SNAPDOCK_STATE")) or k in ("WHISPER_CLI", "GGML_BACKEND_PATH", "LANMOUSE_BIN")]:
+        del _os.environ[_k]
+
+import json, os, re, subprocess, sys, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}")
+MODE_RE = re.compile(r"(\d{3,5})x(\d{3,5})@(\d{1,3}(?:\.\d{1,3})?)")
+POS_RE = re.compile(r"(-?\d{1,5})x(-?\d{1,5})")
+FAKE_MON = os.environ.get("SD_DISPLAYS_FAKE_MONITORS")       # test seam: a hyprctl-style JSON file
+FAKE_LOG = os.environ.get("SD_DISPLAYS_FAKE_LOG")            # test seam: append the line that would be sent instead of sending it
+SETTLE = float(os.environ.get("SD_DISPLAYS_SETTLE") or 0.7)
+
+
+def say(o, code=0):
+    print(json.dumps(o)); return code
+
+
+def fail(msg, code=2, **kw):
+    d = {"ok": False, "error": msg}; d.update(kw); return say(d, code)
+
+
+def hypr(args, timeout=8):
+    p = subprocess.run(["hyprctl"] + args, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+    return p.returncode, (p.stdout or "") + (p.stderr or "")
+
+
+def live():
+    """the compositor's own list of screens, cleaned. Raises RuntimeError when there is nothing to talk to."""
+    if FAKE_MON:
+        raw = open(FAKE_MON).read()
+    else:
+        try: rc, raw = hypr(["monitors", "all", "-j"])
+        except (OSError, subprocess.SubprocessError) as e: raise RuntimeError("cannot run hyprctl: %s" % e)
+        if rc != 0: raise RuntimeError("hyprctl said: %s" % raw.strip()[:120])
+    try: arr = json.loads(raw)
+    except ValueError: raise RuntimeError("hyprctl did not return a screen list")
+    if not isinstance(arr, list): raise RuntimeError("hyprctl did not return a screen list")
+    byid = {}
+    for m in arr[:16]:
+        if isinstance(m, dict) and isinstance(m.get("name"), str) and NAME_RE.fullmatch(m["name"]): byid[m.get("id")] = m["name"]
+    out = []
+    for m in arr[:16]:
+        if not (isinstance(m, dict) and isinstance(m.get("name"), str) and NAME_RE.fullmatch(m["name"])): continue
+        def n(k, d=0):
+            v = m.get(k)
+            return v if isinstance(v, (int, float)) and not isinstance(v, bool) and v == v else d
+        modes = {}
+        for s in (m.get("availableModes") or [])[:200]:
+            mm = re.fullmatch(r"(\d{3,5})x(\d{3,5})@(\d{1,3}(?:\.\d{1,3})?)Hz", s) if isinstance(s, str) else None
+            if mm: modes.setdefault((int(mm.group(1)), int(mm.group(2))), []).append(round(float(mm.group(3)), 2))
+        text = lambda k: "".join(c for c in str(m.get(k) or "") if c.isprintable())[:60]
+        ident = "|".join(x for x in (text("make"), text("model"), text("serial")) if x) or m["name"]
+        ident = re.sub(r"[^A-Za-z0-9._:@|+ -]", "", ident)[:100] or m["name"]
+        mir = m.get("mirrorOf")
+        mirror = byid.get(int(mir)) if isinstance(mir, (int, str)) and str(mir).lstrip("-").isdigit() else None
+        out.append({"name": m["name"], "key": ident, "desc": text("description") or text("model") or m["name"],
+                    "w": int(n("width")), "h": int(n("height")), "hz": round(float(n("refreshRate")), 2),
+                    "x": int(n("x")), "y": int(n("y")), "scale": round(float(n("scale", 1)), 3), "transform": int(n("transform")),
+                    "mirror": mirror or "none", "disabled": m.get("disabled") is True,
+                    "custom": bool(modes) and not any(w == int(n("width")) and h == int(n("height")) and any(abs(r - float(n("refreshRate"))) < 0.06 for r in rs) for (w, h), rs in modes.items()),
+                    "modes": [{"w": w, "h": h, "rates": sorted(set(r), reverse=True)} for (w, h), r in sorted(modes.items(), key=lambda kv: (-kv[0][0] * kv[0][1], -kv[0][0]))]})
+    return out
+
+
+def spec_of(mon):
+    return {"mode": "%dx%d@%s" % (mon["w"], mon["h"], ("%.2f" % mon["hz"]).rstrip("0").rstrip(".")), "pos": "%dx%d" % (mon["x"], mon["y"]),
+            "scale": mon["scale"], "transform": mon["transform"], "mirror": mon["mirror"]}
+
+
+def parse_spec(mon, mons, kv):
+    """requested changes -> a full, checked spec. Returns (spec, error)."""
+    s = spec_of(mon)
+    if mon["modes"] and not any(x["w"] == mon["w"] and x["h"] == mon["h"] and any(abs(r - mon["hz"]) < 0.06 for r in x["rates"]) for x in mon["modes"]):
+        # the screen runs a mode that is not one of the modes it reports (a custom modeline written in the owner's own Hyprland config).
+        # Changing anything would mean re-sending a mode we cannot reproduce, so it is left exactly as it is.
+        return None, "%s uses a custom mode from your own Hyprland config; SnapDock leaves it alone" % mon["name"]
+    for k, v in kv.items():
+        if k == "mode":
+            m = MODE_RE.fullmatch(v)
+            if not m: return None, "mode must look like 1920x1080@60"
+            w, h, hz = int(m.group(1)), int(m.group(2)), float(m.group(3))
+            if not (200 <= w <= 16384 and 200 <= h <= 16384 and 1 <= hz <= 500): return None, "mode out of range"
+            if mon["modes"]:
+                ok = any(x["w"] == w and x["h"] == h and any(abs(r - hz) < 0.06 for r in x["rates"]) for x in mon["modes"])
+                if not ok: return None, "%s does not report the mode %s" % (mon["name"], v)
+            elif not (w == mon["w"] and h == mon["h"]): return None, "%s reports no list of modes, so only its current size can be kept" % mon["name"]
+            s["mode"] = "%dx%d@%s" % (w, h, ("%.2f" % hz).rstrip("0").rstrip("."))
+        elif k == "pos":
+            m = POS_RE.fullmatch(v)
+            if not m or abs(int(m.group(1))) > 32000 or abs(int(m.group(2))) > 32000: return None, "pos must look like 1920x0"
+            s["pos"] = "%dx%d" % (int(m.group(1)), int(m.group(2)))
+        elif k == "scale":
+            try: f = float(v)
+            except ValueError: return None, "scale must be a number"
+            if not (0.5 <= f <= 4) or f != f: return None, "scale must be between 0.5 and 4"
+            s["scale"] = round(f, 2)
+        elif k == "transform":
+            if not re.fullmatch(r"[0-7]", v): return None, "transform must be 0 to 7"
+            s["transform"] = int(v)
+        elif k == "mirror":
+            if v != "none" and not any(o["name"] == v and o["name"] != mon["name"] for o in mons): return None, "mirror must be none or another connected screen"
+            s["mirror"] = v
+        else:
+            return None, "unknown setting %r" % k[:20]
+    return s, None
+
+
+def lua_line(name, s):
+    # every piece is a checked token: name from the compositor's own list, mode/pos by regex, numbers formatted here
+    parts = ['output = "%s"' % name, 'mode = "%s"' % s["mode"], 'position = "%s"' % s["pos"], "scale = %s" % ("%.2f" % s["scale"]).rstrip("0").rstrip("."),
+             "transform = %d" % s["transform"]]
+    # a mirror is only cleared by naming nothing: leaving the key out keeps the old mirror (checked on Hyprland 0.56)
+    parts.append('mirror = "%s"' % ("" if s.get("mirror") in (None, "none") else s["mirror"]))
+    return "hl.monitor({ " + ", ".join(parts) + " })"
+
+
+def send(line):
+    if FAKE_LOG:
+        with open(FAKE_LOG, "a") as f: f.write(line + "\n")
+        return True, ""
+    rc, out = hypr(["eval", line])
+    return rc == 0 and out.strip().lower() in ("ok", ""), out.strip()[:160]
+
+
+def same(mon, s):
+    """does the live screen match the spec we asked for?"""
+    return (spec_of(mon)["mode"].split("@")[0] == s["mode"].split("@")[0]
+            and abs(mon["hz"] - float(s["mode"].split("@")[1])) < 0.6 and spec_of(mon)["pos"] == s["pos"]
+            and abs(mon["scale"] - s["scale"]) < 0.06 and mon["transform"] == s["transform"] and mon["mirror"] == (s.get("mirror") or "none"))
+
+
+def find(mons, name):
+    return next((m for m in mons if m["name"] == name), None)
+
+
+def do_apply(name, s_new, mon_before):
+    prev = spec_of(mon_before)
+    ok, msg = send(lua_line(name, s_new))
+    time.sleep(0 if FAKE_LOG else SETTLE)
+    now = find(live(), name)
+    if ok and now and (FAKE_LOG or same(now, s_new)):
+        return {"ok": True, "reverted": False, "previous": prev, "now": spec_of(now) if now else s_new}
+    # not taken: put the old setting back, and say so
+    send(lua_line(name, prev)); time.sleep(0 if FAKE_LOG else SETTLE)
+    back = find(live(), name)
+    return {"ok": False, "reverted": True, "why": "the screen did not keep that setting" + (" (%s)" % msg if msg and msg.lower() != "ok" else ""), "previous": prev, "now": spec_of(back) if back else prev}
+
+
+def cmd_apply(a):
+    if len(a) < 2: return fail("usage: apply NAME k=v ...", 64)
+    try: mons = live()
+    except RuntimeError as e: return fail(str(e))
+    mon = find(mons, a[0])
+    if not mon: return fail("no connected screen called %r" % a[0][:40])
+    kv = {}
+    for item in a[1:9]:
+        if "=" not in item: return fail("expected k=v, got %r" % item[:30], 64)
+        k, v = item.split("=", 1); kv[k] = v
+    s, err = parse_spec(mon, mons, kv)
+    if err: return fail(err, 65)
+    r = do_apply(mon["name"], s, mon)
+    return say(r, 0 if r["ok"] else 3)
+
+
+def settings_get():
+    p = subprocess.run([os.path.join(HERE, "sd-settings"), "get"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+    return json.loads(p.stdout) if p.returncode == 0 else {}
+
+
+def cmd_save(a):
+    try: mons = live()
+    except RuntimeError as e: return fail(str(e))
+    d = {}
+    for m in mons:
+        if m["disabled"]: continue
+        sp = spec_of(m); d[m["key"]] = {"mode": sp["mode"], "pos": sp["pos"], "scale": sp["scale"], "transform": sp["transform"], "mirror": sp["mirror"] if sp["mirror"] != "none" else "none"}
+    # mirror is stored by screen name (it only means something with the same screens connected)
+    p = subprocess.run([os.path.join(HERE, "sd-settings"), "set", "displays", json.dumps(d)], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+    if p.returncode != 0: return fail("could not save: %s" % (p.stderr or "").strip()[:100])
+    return say({"ok": True, "saved": sorted(d.keys())})
+
+
+def cmd_ensure(a):
+    try: mons = live(); saved = (settings_get().get("displays") or {})
+    except RuntimeError as e: return fail(str(e))
+    done = []
+    if not isinstance(saved, dict): saved = {}
+    # screens that are mirrored to another first, so an arrangement is never fought over
+    for m in mons:
+        want = saved.get(m["key"])
+        if m["disabled"] or not isinstance(want, dict): continue
+        kv = {k: str(want[k]) for k in ("mode", "pos", "scale", "transform", "mirror") if k in want}
+        s, err = parse_spec(m, mons, kv)
+        if err: done.append({"screen": m["name"], "skipped": err}); continue
+        if (FAKE_LOG is None and same(m, s)) or (FAKE_LOG and spec_of(m) == s): continue
+        r = do_apply(m["name"], s, m); done.append({"screen": m["name"], "ok": r["ok"], "why": r.get("why", "")})
+    return say({"ok": True, "changed": done})
+
+
+def main(a):
+    if not a: print(__doc__, file=sys.stderr); return 64
+    if a[0] == "list":
+        try: return say({"ok": True, "monitors": live()})
+        except RuntimeError as e: return fail(str(e))
+    if a[0] == "apply": return cmd_apply(a[1:])
+    if a[0] == "save": return cmd_save(a[1:])
+    if a[0] == "ensure": return cmd_ensure(a[1:])
+    print(__doc__, file=sys.stderr); return 64
+
+
+if __name__ == "__main__":
+    try: sys.exit(main(sys.argv[1:]))
+    except subprocess.TimeoutExpired: sys.exit(fail("the compositor did not answer in time"))

@@ -1,0 +1,41 @@
+{
+  "_comment": "SnapDock AI fuel — price table. Used ONLY to price ledger tokens for a provider when the ledger has no recorded cost of its own (Hermes' actual_cost_usd / estimated_cost_usd always wins). Edit numbers here, never in code.",
+  "_source": "DeepSeek: https://api-docs.deepseek.com/quick_start/pricing ; others: each vendor's public pricing page. USD per 1,000,000 tokens. Cache-hit = cache_read, cache-miss write = cache_write.",
+  "_date": "2026-10-22",
+  "currency": "USD",
+  "unit": "per_million_tokens",
+  "providers": {
+    "deepseek": {
+      "models": {
+        "deepseek-flash":    { "input": 0.28, "output": 0.42, "cache_read": 0.028, "cache_write": 0.28 },
+        "deepseek-v4-pro":   { "input": 0.55, "output": 2.19, "cache_read": 0.055, "cache_write": 0.55 },
+        "deepseek-chat":     { "input": 0.28, "output": 0.42, "cache_read": 0.028, "cache_write": 0.28 },
+        "deepseek-reasoner": { "input": 0.55, "output": 2.19, "cache_read": 0.055, "cache_write": 0.55 }
+      }
+    },
+    "anthropic": {
+      "models": {
+        "claude-sonnet-4": { "input": 3.0, "output": 15.0, "cache_read": 0.3, "cache_write": 3.75 },
+        "claude-opus-4":   { "input": 15.0, "output": 75.0, "cache_read": 1.5, "cache_write": 18.75 },
+        "claude-haiku-4":  { "input": 0.8, "output": 4.0, "cache_read": 0.08, "cache_write": 1.0 }
+      }
+    },
+    "openai": {
+      "models": {
+        "gpt-5":      { "input": 1.25, "output": 10.0, "cache_read": 0.125, "cache_write": 1.25 },
+        "gpt-5-mini": { "input": 0.25, "output": 2.0, "cache_read": 0.025, "cache_write": 0.25 }
+      }
+    },
+    "fireworks": {
+      "default": { "input": 0.9, "output": 0.9, "cache_read": 0.9, "cache_write": 0.9 }
+    },
+    "xai": {
+      "models": {
+        "grok-4": { "input": 3.0, "output": 15.0, "cache_read": 0.75, "cache_write": 3.0 }
+      }
+    },
+    "nvidia": { "models": {} },
+    "groq": { "models": {} },
+    "gemini": { "models": {} }
+  }
+}

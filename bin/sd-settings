@@ -1,0 +1,620 @@
+#!/usr/bin/env python3
+"""SnapDock settings: the ONLY writer of ~/.config/snapdock/settings.json.
+Atomic (temp file in the same folder, mode 0600, fsync, rename, fsync of the folder) under an exclusive flock, so concurrent
+callers never clobber each other and a crash or kill -9 at ANY instant leaves the old file or the new one, never half of one.
+Errors go to stderr and a non-zero exit - never swallowed.
+
+DATA-LOSS RULES (a pin must never be forgotten):
+  * every write is done at once, by the command that asked for it (nothing is saved "on exit" or on a timer);
+  * after each good write settings.json.bak is a mirror of the new file; before a write that makes the pin list SHORTER by more than one,
+    the old file is also kept as settings.json.<time>.bak (the newest 10 are kept);
+  * a missing, empty or unreadable settings.json is RESTORED from the newest valid backup (the broken file is kept as .corrupt-<time>);
+    defaults are used only on a true first start (no settings file AND no backup);
+  * a write command ignores SIGTERM/SIGHUP/SIGINT while it runs, so stopping the dock cannot cut it in half.
+  sd-settings recover          make sure a good settings.json exists; prints {"state": ok|restored|first_start|unreadable, ...}
+  sd-settings seed ID...       first start only: write the default pins (does nothing if a settings file or a backup exists)
+Usage:
+  sd-settings path
+  sd-settings get
+  sd-settings pin ID | unpin ID
+  sd-settings web-add NAME URL | web-rm ID
+  sd-settings focus [ID...] | focus-clear
+  sd-settings zone MON JSON | zone-clear MON
+  sd-settings world-add ZONE | world-rm ZONE
+  sd-settings set KEY JSON"""
+# --- SECURITY: test hooks are inert in an installed copy. The environment variables below exist only so the test-suite can point this tool at a fake
+# server, a fake tool or a temp folder. In the INSTALLED package (/usr/share/snapdock) they are removed before anything reads them, so nothing that can
+# set the dock's environment (a poisoned environment.d file, a user unit) can redirect a request, swap a tool for another program or change what runs.
+import os as _os
+if _os.path.realpath(__file__).startswith("/usr/share/snapdock/"):
+    for _k in [k for k in _os.environ if k.startswith(("SD_", "SNAPDOCK_ALARMS_", "SNAPDOCK_STORE", "SNAPDOCK_STATE", "SNAPDOCK_CATALOG")) or k in ("WHISPER_CLI", "GGML_BACKEND_PATH", "LANMOUSE_BIN", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "PYTHONHTTPSVERIFY")]:
+        del _os.environ[_k]
+
+import fcntl, glob, json, os, re, signal, stat, sys, tempfile, time
+
+WIDGET_KINDS = ("crypto", "stocks", "flights", "sports", "weather", "fuel", "clock")      # the desktop widgets: a fixed list, nothing else can be asked for
+DOCK_BUTTONS = ("search", "scroller", "launchpad", "shot", "snap", "zones", "calc", "notes", "radio", "rabbit-ears", "wallpaper", "saver", "desktop", "lock", "trash", "lanmouse", "calendar", "power", "clock", "fuel")
+BAR_TOOLS = ("fuel", "clock", "calendar", "calc", "notes", "radio", "tv", "wallpaper", "saver", "launchpad", "shot", "snap", "lanmouse", "displays", "settings")
+DEFAULTS = {
+    "version": 2,
+    "pins": [],
+    "iconSize": 48,
+    "animations": True,
+    "updatesBadge": True,   # count of waiting package updates on the Omarchy Store icon (a read-only check, see SECURITY-REVIEW.md); off in Light mode
+    "updatesHours": 6,
+    "updatesIncludeSystem": False,   # also count ALL pending pacman updates (not just Omarchy's own) in the "Omarchy system updates" line      # how often the check may run (hours): 1..48
+    "menuStyle": "classic", # the look of every menu and card: classic | glassA | glassB | glassC
+    "menus": "off",         # menus and cards slide out of the dock edge: off | slide
+    "dockStyle": "classic", # what lights the focused / hovered app in the dock: classic | glassA | glassB | glassC | glassD | wave | neon
+    "glassFamily": "classic", # one switch for menus and dock together: classic | glassA | glassB | glassC | glassD (menus have no D: they wear C)
+    "glide": "off",         # gliding pills behind the focused app / under the pointer: off | tab | plate
+    "expand": "off",        # the expand handle on the dock's inner edge: off | on
+    "dockExpanded": False,  # the dock shows the names of its items
+    "glass": "off",         # dock material: off | cobalt | smoke
+    "wave": "normal",       # dock wave: off | subtle | normal | strong (off automatically in light mode)
+    "lite": "auto",         # light mode for old/weak computers: auto (decided by sd-hw) | on | off
+    "helper": False,        # Help helper (AI answers from the guide): OFF until the user turns it on AND gives their own key
+    "marqueeGlow": True,
+    "winControls": True,
+    "snapPicker": True,     # layout panel when a window is dragged to the top edge
+    "snapAssist": True,     # after a snap, offer the other windows for the empty spots    # the small control pill on the focused window + drag-to-edge
+    "voice": False,         # optional voice search (needs whisper-cpp + a model); OFF until the user turns it on
+    "focusMode": [],        # canonical app ids; empty = show everything (full strip)
+    "webShortcuts": [],     # [{id, name, url, icon}]
+    "zones": {},            # { monitorName: [{x,y,w,h} normalized 0..1] }
+    "dockStates": {},       # { monitorName: {visible: bool} } - per-monitor dock state
+    "searchAi": False,      # search: opt-in AI query understanding (default fully local)
+    "autoHalves": True,     # a new window opening over one big window pairs with it, left | right
+    "clock24h": False,      # clock suite: 12h (default) / 24h
+    "hideStockBar": False,  # OFF by default: the Omarchy bar (with all its plugins) is never hidden unless you switch this on. On: the SnapDock bar REPLACES it (it returns the moment ours stops)
+    "bar": False,           # SnapDock's own top bar replaces the stock bar: OFF until the user turns it on (the stock bar returns by itself if ours ever stops)
+    "docksRestored30": False,   # set once: 4.0.0-30 switched every dock that an earlier build had switched off back on, one time
+    "virtualDocks": False,  # a dock on screens the compositor made up (remote desktop / test bench outputs): off unless you want it
+    "dockHidden": [],       # dock buttons the owner switched off (fixed ids; Settings itself can never be hidden)
+    "barTools": [],         # dock tools shown inside the top bar (fixed list of ids, at most 10)
+    "barApps": [],          # desktop ids of apps shown inside the top bar (at most 12)
+    "barLook": "a",         # which look the top bar wears: a (Islands) | b (Edge-less) | c (Light glass strip)
+    "worldZones": ["Europe/London", "Asia/Tokyo"],   # world clocks (IANA zone ids)
+}
+cfg_dir = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "snapdock")
+path = os.path.join(cfg_dir, "settings.json")
+
+# Canonical app identity: known duplicate launcher ids / window classes fold onto one
+# canonical id (the Hermes desktop app ships as both hermes-desktop.desktop and
+# com.nousresearch.hermes.desktop). Keep this in sync with shell.qml `aliases`.
+ALIASES = {
+    "hermes": "com.nousresearch.hermes",
+    "hermes-desktop": "com.nousresearch.hermes",
+    "com.nousresearch.hermes": "com.nousresearch.hermes",
+    # Telegram's window appId is org.telegram, its desktop id org.telegram.desktop:
+    # fold them so a pin never spawns a second icon once the app is running.
+    "org.telegram": "org.telegram.desktop",
+}
+
+def canon(s):
+    # Do NOT strip ".desktop": an app's id can itself end in it (org.telegram.desktop). Stripping
+    # would write "org.telegram" into pins and orphan the pin. The dock resolves the filename
+    # form at read time (shell.qml lookupKey), so it is safe to store the id exactly as given.
+    s = s.strip().lower()
+    return ALIASES.get(s, s)
+
+def web_id(url):
+    """Canonical id for a web shortcut: web:<host> so duplicates never spawn."""
+    u = url.strip()
+    if "://" not in u:
+        u = "https://" + u
+    host = u.split("://", 1)[1].split("/", 1)[0].split(":")[0].lower()
+    return "web:" + host
+
+BAK = path + ".bak"
+
+def log(msg):
+    try: print("sd-settings: " + msg, file=sys.stderr, flush=True)
+    except (OSError, ValueError): pass                       # the dock may already be gone; a closed pipe must never stop a write
+
+
+# ============================================================================================================================
+# SECURITY LAYER. Every byte that comes out of settings.json (or a backup) is untrusted DATA: the file is in the user's home and anything
+# that runs as the user, or any program with write access to ~/.config, can change it. Nothing here ever executes data, and what is
+# read is cleaned to a fixed schema before the dock sees it.
+# ============================================================================================================================
+MAX_FILE = 1 << 20            # settings are a few KB; anything over 1 MiB is not a settings file
+MAX_PINS, MAX_WEB, MAX_FOCUS, MAX_WORLD, MAX_ZONES = 300, 60, 300, 12, 40
+ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@+-]{0,119}")          # a desktop id / web id: no spaces, no slashes, no leading '-', no control chars
+HOST_RE = re.compile(r"[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?")
+
+def refuse(msg):
+    log("refusing: " + msg)
+    sys.exit(2)
+
+def is_link(p):
+    try: return stat.S_ISLNK(os.lstat(p).st_mode)
+    except OSError: return False
+
+def check_dir():
+    """The settings folder must be a real directory owned by us. Never follow a symlink for it; create it private; tighten it if it was loose."""
+    if is_link(cfg_dir): refuse("%s is a symbolic link" % cfg_dir)
+    try:
+        os.makedirs(cfg_dir, mode=0o700, exist_ok=True)
+        st = os.lstat(cfg_dir)
+    except OSError as e:
+        refuse("cannot use %s: %s" % (cfg_dir, e))
+    if not stat.S_ISDIR(st.st_mode): refuse("%s is not a directory" % cfg_dir)
+    if st.st_uid != os.getuid(): refuse("%s is not owned by you" % cfg_dir)
+    if st.st_mode & 0o077:
+        try: os.chmod(cfg_dir, 0o700)
+        except OSError: pass
+
+def safe_read(p, limit=MAX_FILE):
+    """bytes of a REGULAR, non-symlink, size-limited file, or None. O_NOFOLLOW: a symlink is never opened."""
+    try:
+        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > limit: return None
+        return os.read(fd, limit + 1)[:limit] if st.st_size else b""
+    finally:
+        os.close(fd)
+
+CLOCK_FACES = ("analog", "digital", "flip", "minimal", "neon", "crystal", "classic", "aqua", "ring")
+KEY_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@+-]{0,79}")
+_DROP = object()
+
+def clean_value(v, depth):
+    """A plain, bounded copy of a JSON value: strings printable and <=300 chars, numbers finite, lists <=100, objects <=60 keys, depth <=4. Else dropped."""
+    if depth > 4: return _DROP
+    if v is None or isinstance(v, bool): return v
+    if isinstance(v, int): return v if -(1 << 53) <= v <= (1 << 53) else _DROP
+    if isinstance(v, float): return v if v == v and abs(v) < 1e15 else _DROP
+    if isinstance(v, str): return "".join(c for c in v if c.isprintable())[:300]
+    if isinstance(v, list):
+        out = []
+        for x in v[:100]:
+            c = clean_value(x, depth + 1)
+            if c is not _DROP: out.append(c)
+        return out
+    if isinstance(v, dict):
+        out = {}
+        for kk, x in list(v.items())[:60]:
+            if isinstance(kk, str) and 0 < len(kk) <= 200 and kk.isprintable():
+                c = clean_value(x, depth + 1)
+                if c is not _DROP: out[kk] = c
+        return out
+    return _DROP
+
+def clean_id(x):
+    return x if isinstance(x, str) and ID_RE.fullmatch(x) and ".." not in x else None
+
+def clean_https(u):
+    if not isinstance(u, str) or len(u) > 400 or not u.startswith("https://"): return None
+    if any(ord(c) < 33 or ord(c) == 127 for c in u): return None
+    host = u[8:].split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+    name, _, port = host.partition(":")
+    if "@" in host or not HOST_RE.fullmatch(name.lower()) or (port and not (port.isdigit() and 0 < int(port) < 65536)): return None
+    return u
+
+def num(x, lo, hi, default, kind=float):
+    try:
+        if isinstance(x, bool) or not isinstance(x, (int, float)) or x != x: return default
+        return kind(max(lo, min(hi, x)))
+    except (OverflowError, ValueError):
+        return default
+
+def one_of(x, allowed, default): return x if isinstance(x, (str, bool)) and x in allowed else default
+
+def clean(d):
+    """Hostile or odd settings in, a well-formed settings object out. Only KNOWN keys survive; every value is checked and bounded; a bad value falls
+    back to its default. (Keys written by other SnapDock parts that this list does not know are listed in EXTRA_KEYS and kept as-is if scalar.)"""
+    if not isinstance(d, dict): return dict(DEFAULTS)
+    o = {}
+    o["version"] = 2
+    pins = []
+    for x in (d.get("pins") if isinstance(d.get("pins"), list) else [])[:5000]:
+        c = clean_id(x)
+        if c and c not in pins: pins.append(c)
+        if len(pins) >= MAX_PINS: break
+    o["pins"] = pins
+    o["iconSize"] = one_of(d.get("iconSize"), (36, 40, 48, 60, 64, 76, 96), DEFAULTS["iconSize"]) if isinstance(d.get("iconSize"), (int, float)) and not isinstance(d.get("iconSize"), bool) else DEFAULTS["iconSize"]
+    for k in ("animations", "updatesBadge", "updatesIncludeSystem", "helper", "marqueeGlow", "winControls", "snapPicker", "snapAssist", "voice", "searchAi", "autoHalves", "clock24h", "bar", "hideStockBar", "virtualDocks", "docksRestored30", "dockExpanded"):
+        o[k] = d[k] if isinstance(d.get(k), bool) else DEFAULTS[k]
+    o["updatesHours"] = num(d.get("updatesHours"), 1, 48, 6, int)
+    o["wave"] = one_of(d.get("wave"), ("off", "subtle", "normal", "strong"), "normal")
+    o["menus"] = one_of(d.get("menus"), ("off", "slide"), "off")
+    o["menuStyle"] = one_of(d.get("menuStyle"), ("classic", "glassA", "glassB", "glassC"), "classic")
+    o["dockStyle"] = one_of(d.get("dockStyle"), ("classic", "glassA", "glassB", "glassC", "glassD", "wave", "neon"), "classic")
+    o["glassFamily"] = one_of(d.get("glassFamily"), ("classic", "glassA", "glassB", "glassC", "glassD", "wave", "neon"), "classic")
+    if "clock.style" in d: o["clock.style"] = one_of(d.get("clock.style"), CLOCK_FACES, "neon")     # only the faces that exist
+    o["glide"] = one_of(d.get("glide"), ("off", "tab", "plate"), "off")
+    o["expand"] = one_of(d.get("expand"), ("off", "on"), "off")
+    o["glass"] = one_of(d.get("glass"), ("off", "cobalt", "smoke"), "off")
+    ba = []
+    for x in (d.get("barApps") if isinstance(d.get("barApps"), list) else [])[:40]:
+        c = clean_id(x)
+        if c and c not in ba: ba.append(c)
+        if len(ba) >= 12: break
+    o["barApps"] = ba
+    bt = []
+    for x in (d.get("barTools") if isinstance(d.get("barTools"), list) else [])[:40]:
+        if isinstance(x, str) and x in BAR_TOOLS and x not in bt: bt.append(x)
+        if len(bt) >= 10: break
+    o["barTools"] = bt
+    wl = []
+    for x in (d.get("widgets") if isinstance(d.get("widgets"), list) else [])[:20]:
+        if isinstance(x, str) and x in WIDGET_KINDS and x not in wl: wl.append(x)
+    o["widgets"] = wl
+    wp = {}
+    for k, v in (d.get("widgetPos") if isinstance(d.get("widgetPos"), dict) else {}).items():
+        if k not in WIDGET_KINDS or not isinstance(v, dict): continue
+        x, y, sz = v.get("x"), v.get("y"), v.get("size")
+        wp[k] = {"x": int(x) if isinstance(x, (int, float)) and not isinstance(x, bool) and -5000 <= x <= 20000 else None,
+                 "y": int(y) if isinstance(y, (int, float)) and not isinstance(y, bool) and -5000 <= y <= 20000 else None,
+                 "size": int(sz) if isinstance(sz, (int, float)) and not isinstance(sz, bool) and 0 <= sz <= 3 else 1,
+                 "front": v.get("front") is True,
+                 "screen": v.get("screen") if isinstance(v.get("screen"), str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}", v.get("screen")) else ""}
+    o["widgetPos"] = wp
+    dh = []
+    for x in (d.get("dockHidden") if isinstance(d.get("dockHidden"), list) else [])[:60]:
+        if isinstance(x, str) and x in DOCK_BUTTONS and x not in dh: dh.append(x)
+    o["dockHidden"] = dh
+    o["barLook"] = one_of(d.get("barLook"), ("a", "b", "c"), "a")
+    o["lite"] = one_of(d.get("lite"), ("auto", "on", "off"), "auto")
+    fm = []
+    for x in (d.get("focusMode") if isinstance(d.get("focusMode"), list) else [])[:MAX_FOCUS]:
+        c = clean_id(x)
+        if c and c not in fm: fm.append(c)
+    o["focusMode"] = fm
+    ws = []
+    for w in (d.get("webShortcuts") if isinstance(d.get("webShortcuts"), list) else [])[:MAX_WEB]:
+        if not isinstance(w, dict): continue
+        u = clean_https(w.get("url")); i = clean_id(w.get("id"))
+        if not u or not i or not i.startswith("web:") or any(v.get("id") == i for v in ws): continue
+        nm = w.get("name") if isinstance(w.get("name"), str) else i
+        ws.append({"id": i, "name": "".join(c for c in nm if c.isprintable())[:60] or i, "url": u, "icon": w.get("icon") if isinstance(w.get("icon"), str) and ID_RE.fullmatch(w.get("icon")) else ""})
+    o["webShortcuts"] = ws
+    z = {}
+    if isinstance(d.get("zones"), dict):
+        for mon, lst in list(d["zones"].items())[:16]:
+            if not (isinstance(mon, str) and 0 < len(mon) <= 80 and mon.isprintable() and isinstance(lst, list)): continue
+            zl = []
+            for q in lst[:MAX_ZONES]:
+                if isinstance(q, dict) and all(isinstance(q.get(k), (int, float)) and not isinstance(q.get(k), bool) for k in ("x", "y", "w", "h")):
+                    zl.append({k: num(q[k], 0, 1, 0) for k in ("x", "y", "w", "h")})
+            z[mon] = zl
+    o["zones"] = z
+    ds = {}
+    if isinstance(d.get("dockStates"), dict):
+        for k, v in list(d["dockStates"].items())[:32]:
+            if isinstance(k, str) and 0 < len(k) <= 200 and k.isprintable() and isinstance(v, dict):
+                ds[k] = {"visible": v.get("visible") is not False}
+                if isinstance(v.get("name"), str) and v["name"].isprintable(): ds[k]["name"] = v["name"][:80]
+    o["dockStates"] = ds
+    wz = [x for x in (d.get("worldZones") if isinstance(d.get("worldZones"), list) else []) if isinstance(x, str) and re.fullmatch(r"[A-Za-z_]+(/[A-Za-z0-9_+-]+){0,2}", x)][:MAX_WORLD]
+    o["worldZones"] = wz if isinstance(d.get("worldZones"), list) else list(DEFAULTS["worldZones"])
+    # ---- layout keys the dock itself reads: strict shapes, because the dock acts on them ----
+    MON_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@|+ -]{0,150}")
+    cp = {}
+    if isinstance(d.get("cardpins"), dict):
+        for k, v in list(d["cardpins"].items())[:40]:
+            if isinstance(k, str) and re.fullmatch(r"[a-z][a-z0-9_-]{0,23}", k) and isinstance(v, dict):
+                x, y = num(v.get("x"), 0, 1, None), num(v.get("y"), 0, 1, None)
+                if x is not None and y is not None: cp[k] = {"x": x, "y": y}
+    o["cardpins"] = cp
+    dl = {}
+    if isinstance(d.get("docklayout"), dict):
+        for k, v in list(d["docklayout"].items())[:16]:
+            if isinstance(k, str) and MON_RE.fullmatch(k) and isinstance(v, dict):
+                e = {}
+                if v.get("edge") in ("bottom", "top", "left", "right"): e["edge"] = v["edge"]
+                if v.get("role") in ("full", "compact"): e["role"] = v["role"]
+                sz = num(v.get("size"), 28, 128, None, int)
+                if sz is not None: e["size"] = sz
+                if e: dl[k] = e
+    o["docklayout"] = dl
+    o["dockprimary"] = d["dockprimary"] if isinstance(d.get("dockprimary"), str) and MON_RE.fullmatch(d["dockprimary"]) else ""
+    # remembered display layout (sd-displays): screen identity -> checked mode/position/scale/rotation/mirror. The dock re-applies these through
+    # the compositor, so every field has an exact shape; anything else is dropped.
+    dsp = {}
+    if isinstance(d.get("displays"), dict):
+        for k, v in list(d["displays"].items())[:16]:
+            if not (isinstance(k, str) and MON_RE.fullmatch(k) and isinstance(v, dict)): continue
+            md, ps = v.get("mode"), v.get("pos")
+            sc, tr = num(v.get("scale"), 0.5, 4, None), num(v.get("transform"), 0, 7, None, int)
+            if not (isinstance(md, str) and re.fullmatch(r"\d{3,5}x\d{3,5}@\d{1,3}(\.\d{1,3})?", md) and isinstance(ps, str) and re.fullmatch(r"-?\d{1,5}x-?\d{1,5}", ps) and sc is not None and tr is not None): continue
+            mr = v.get("mirror")
+            dsp[k] = {"mode": md, "pos": ps, "scale": sc, "transform": tr, "mirror": mr if isinstance(mr, str) and (mr == "none" or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}", mr)) else "none"}
+    o["displays"] = dsp
+    # scrolling ticker (sd-ticker): every source is OFF unless the owner switched it on; ids and symbols must match strict patterns because they end up in a URL
+    tk = d.get("ticker") if isinstance(d.get("ticker"), dict) else {}
+    o["ticker"] = {"crypto": tk.get("crypto") is True, "stocks": tk.get("stocks") is True,
+                   "sports": tk.get("sports") is True, "leagues": [x for x in (tk.get("leagues") if isinstance(tk.get("leagues"), list) else []) if x in ("nba", "nfl", "mlb", "nhl", "wnba", "ncaaf", "ncaam", "epl", "laliga", "bundesliga", "seriea", "ligue1", "mls", "ucl")][:8],
+                   "teams": [x for x in (tk.get("teams") if isinstance(tk.get("teams"), list) else []) if isinstance(x, str) and re.fullmatch(r"[A-Z]{2,4}", x)][:30],
+                   "alerts": {k: (tk.get("alerts") if isinstance(tk.get("alerts"), dict) else {}).get(k) is True for k in ("start", "score", "final")},
+                   "quiet": {"on": (tk.get("quiet") if isinstance(tk.get("quiet"), dict) else {}).get("on") is True,
+                             "from": next((q for q in [(tk.get("quiet") if isinstance(tk.get("quiet"), dict) else {}).get("from")] if isinstance(q, str) and re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", q)), "22:00"),
+                             "to": next((q for q in [(tk.get("quiet") if isinstance(tk.get("quiet"), dict) else {}).get("to")] if isinstance(q, str) and re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", q)), "07:00")},
+                   "flights": tk.get("flights") is True, "routes": tk.get("routes") is True, "nearby": tk.get("nearby") is True, "widget": tk.get("widget") is True,
+                   "airport": tk["airport"] if isinstance(tk.get("airport"), str) and re.fullmatch(r"[A-Z]{3}", tk["airport"]) else "YYZ",
+                   "coins": [c for c in (tk.get("coins") if isinstance(tk.get("coins"), list) else []) if isinstance(c, str) and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", c)][:30],
+                   "symbols": [x for x in (tk.get("symbols") if isinstance(tk.get("symbols"), list) else []) if isinstance(x, str) and re.fullmatch(r"[A-Z0-9^][A-Z0-9.^=-]{0,11}", x)][:15],
+                   "flightList": [y for y in [re.sub(r"[\s-]+", "", x).upper() for x in (tk.get("flightList") if isinstance(tk.get("flightList"), list) else []) if isinstance(x, str) and len(x) <= 20] if re.fullmatch(r"[A-Z0-9]{2,8}", y)][:8]}
+    rb = d.get("radiobar") if isinstance(d.get("radiobar"), dict) else {}
+    o["radiobar"] = {"on": rb.get("on") is True,
+                     "screen": rb["screen"] if isinstance(rb.get("screen"), str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}", rb["screen"]) else "",
+                     "x": num(rb.get("x"), 0, 1, 0.28)}
+    # Every OTHER key (per-card settings, 3.x leftovers, things a future card adds) is kept, because deleting a user's settings would be its own
+    # kind of harm, but only as clean data: a plain key name, a bounded scalar, or a small bounded plain structure. Nothing is ever executed.
+    n_extra = 0
+    for k, v in list(d.items())[:400]:
+        if k in o or not isinstance(k, str) or not KEY_RE.fullmatch(k): continue
+        cv = clean_value(v, 0)
+        if cv is not _DROP:
+            o[k] = cv; n_extra += 1
+        if n_extra >= 200: break
+    return o
+
+
+def parse_json(raw):
+    """dict or None. Size-limited, never raises: deep nesting (a recursion bomb) and junk are 'not settings'."""
+    if raw is None or not raw.strip(): return None
+    try:
+        d = json.loads(raw.decode("utf-8", "strict"))
+    except (ValueError, RecursionError, UnicodeDecodeError, MemoryError):
+        return None
+    return d if isinstance(d, dict) and d else None
+
+def read_valid(p):
+    """The CLEANED settings object in file p, or None if it is missing, empty, a symlink, too big, not JSON or not an object with content."""
+    d = parse_json(safe_read(p))
+    return clean(d) if d is not None else None
+
+def backups():
+    """Backup files, newest first: the rolling mirror and the timestamped ones."""
+    ok = re.compile(re.escape(os.path.basename(path)) + r"(\.bak|\.\d{9,12}\.bak)")
+    c = [p for p in [BAK] + glob.glob(path + ".*.bak") if ok.fullmatch(os.path.basename(p)) and not is_link(p) and os.path.isfile(p)]
+    return sorted(c, key=lambda p: os.path.getmtime(p), reverse=True)
+
+def fsync_dir():
+    try:
+        fd = os.open(cfg_dir, os.O_RDONLY)
+        try: os.fsync(fd)
+        finally: os.close(fd)
+    except OSError: pass
+
+def write_atomic(dst, data):
+    """data (bytes) -> dst: temp file in the same folder (0600), fsync, rename over dst, fsync the folder. All or nothing."""
+    check_dir()
+    if is_link(dst): refuse("%s is a symbolic link; not writing through it" % dst)
+    if os.path.lexists(dst) and not stat.S_ISREG(os.lstat(dst).st_mode): refuse("%s is not a regular file" % dst)
+    fd, tmp = tempfile.mkstemp(dir=cfg_dir, prefix=".settings.", suffix=".tmp")           # O_CREAT|O_EXCL, random name, mode 0600 from the start
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data); f.flush(); os.fsync(f.fileno())
+            if os.environ.get("SD_SETTINGS_SLOW_WRITE"): time.sleep(0.4)      # tests only: hold the write open so a signal can land inside it
+        os.replace(tmp, dst)
+    except BaseException:
+        try: os.unlink(tmp)
+        except OSError: pass
+        raise
+    fsync_dir()
+
+def restore_from_backup(why):
+    for b in backups():
+        if read_valid(b) is not None:
+            if os.path.lexists(path) and not is_link(path):           # keep the broken file for forensics, never silently destroy it
+                try: os.replace(path, "%s.corrupt-%d" % (path, int(time.time())))
+                except OSError: pass
+            write_atomic(path, (json.dumps(read_valid(b), indent=2) + "\n").encode())      # the cleaned copy, never the raw bytes of a backup
+            log("settings.json was %s: restored from %s" % (why, os.path.basename(b)))
+            return b
+    return None
+
+def ensure_good():
+    """Return (state, detail). Makes sure settings.json is a valid object, restoring from a backup when it is not."""
+    if read_valid(path) is not None: return "ok", ""
+    existed = os.path.exists(path)
+    why = "empty or unreadable" if existed else "missing"
+    r = restore_from_backup(why)
+    if r: return "restored", os.path.basename(r)
+    if not existed and not backups(): return "first_start", ""
+    return "unreadable", why
+
+def load():
+    state, detail = ensure_good()
+    if state == "unreadable":
+        log("%s is unreadable and there is no backup; refusing to overwrite it" % path)
+        sys.exit(2)
+    if state == "first_start": return dict(DEFAULTS)
+    d = read_valid(path)
+    if d is None: refuse("%s could not be read" % path)
+    return {**DEFAULTS, **d}
+
+def save(d):
+    old_raw = safe_read(path); old = parse_json(old_raw)
+    d = clean(d)
+    new_raw = (json.dumps(d, indent=2) + "\n").encode()
+    # the pin list got shorter by more than one: keep the old file as a timestamped backup before replacing it
+    if isinstance(old, dict) and old_raw and len(old.get("pins", []) if isinstance(old.get("pins"), list) else []) - len(d.get("pins", [])) > 1:
+        write_atomic("%s.%d.bak" % (path, int(time.time())), old_raw)
+        for extra in sorted(glob.glob(path + ".*.bak"), key=os.path.getmtime, reverse=True)[10:]:
+            try: os.unlink(extra)
+            except OSError: pass
+    write_atomic(path, new_raw)
+    write_atomic(BAK, new_raw)                                         # rolling mirror of the newest good file
+
+def main(a):
+    if not a: print(__doc__, file=sys.stderr); return 64
+    if a[0] == "path": print(path); return 0
+    for sg in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGPIPE):
+        signal.signal(sg, signal.SIG_IGN)                           # a write is never cut in half by the dock being stopped
+    check_dir()
+    lock = os.path.join(cfg_dir, ".lock")
+    if is_link(lock): refuse("the lock file is a symbolic link")
+    lfd = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(lfd, "w") as lk:
+        try: os.fchmod(lfd, 0o600)
+        except OSError: pass
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        if a[0] == "recover":
+            state, detail = ensure_good()
+            print(json.dumps({"state": state, "from": detail})); return 0 if state != "unreadable" else 2
+        if a[0] == "seed":
+            state, detail = ensure_good()
+            if state != "first_start":
+                print(json.dumps({"seeded": False, "state": state})); return 0
+            d = dict(DEFAULTS); d["pins"] = [canon(x) for x in a[1:]]
+            save(d); print(json.dumps({"seeded": True, "pins": d["pins"]})); return 0
+        d = load()
+        try:
+            with open(path) as _f: raw_keys = set(json.load(_f).keys())
+        except Exception: raw_keys = set()
+        if a[0] == "get":
+            print(json.dumps(d)); return 0
+        if a[0] in ("pin", "unpin") and len(a) == 2:
+            i = clean_id(canon(a[1]))
+            if i is None:
+                print("sd-settings: %r is not a valid app id (letters, digits and . _ : @ + - only, no spaces, slashes or leading dash)" % a[1][:60], file=sys.stderr); return 64
+            pins = [canon(p) for p in d["pins"]]
+            if a[0] == "pin" and i not in pins and len(pins) < MAX_PINS: pins.append(i)
+            if a[0] == "unpin": pins = [p for p in pins if p != i]
+            d["pins"] = list(dict.fromkeys(pins))
+        elif a[0] == "web-add" and len(a) == 3:
+            raw = a[2].strip()
+            if re.match(r"[A-Za-z][A-Za-z0-9+.-]*:", raw) and not raw.lower().startswith("https://"):
+                if "://" in raw or raw.split(":", 1)[0].lower() in ("javascript", "data", "file", "vbscript", "about", "blob", "http", "ftp", "mailto", "tel"):
+                    print("sd-settings: web shortcuts must be https:// addresses", file=sys.stderr); return 64      # an explicit other scheme is refused, never "fixed"
+            if "://" not in raw: raw = "https://" + raw
+            url = clean_https(raw)
+            if url is None:
+                print("sd-settings: web shortcuts must be https:// addresses with a normal host name", file=sys.stderr); return 64
+            wid = web_id(url)
+            if clean_id(wid) is None:
+                print("sd-settings: that address cannot be turned into a shortcut id", file=sys.stderr); return 64
+            ws = [w for w in d["webShortcuts"] if w.get("id") != wid]
+            ws.append({"id": wid, "name": "".join(c for c in a[1].strip() if c.isprintable())[:60] or wid, "url": url, "icon": ""})
+            d["webShortcuts"] = ws
+        elif a[0] == "web-rm" and len(a) == 2:
+            d["webShortcuts"] = [w for w in d["webShortcuts"] if w.get("id") != a[1]]
+        elif a[0] == "focus" and len(a) >= 1:
+            d["focusMode"] = list(dict.fromkeys(c for c in (clean_id(canon(x)) for x in a[1:]) if c))[:MAX_FOCUS]
+        elif a[0] == "focus-clear":
+            d["focusMode"] = []
+        elif a[0] == "zone" and len(a) == 3:
+            try: zones = json.loads(a[2])
+            except (ValueError, RecursionError):
+                print("sd-settings: zone JSON is not valid", file=sys.stderr); return 64
+            if not isinstance(zones, list) or len(zones) > MAX_ZONES or not (0 < len(a[1]) <= 80 and a[1].isprintable()):
+                print("sd-settings: zone JSON must be an array of at most %d zones for a plain monitor name" % MAX_ZONES, file=sys.stderr); return 64
+            for z in zones:
+                if not (isinstance(z, dict) and all(isinstance(z.get(k), (int, float)) and not isinstance(z.get(k), bool) for k in ("x", "y", "w", "h"))):
+                    print("sd-settings: each zone needs numeric x,y,w,h", file=sys.stderr); return 64
+            d["zones"][a[1]] = [{k: num(z[k], 0, 1, 0) for k in ("x", "y", "w", "h")} for z in zones]
+        elif a[0] == "zone-clear" and len(a) == 2:
+            d["zones"].pop(a[1], None)
+        elif a[0] == "dock" and 3 <= len(a) <= 5 and a[2] in ("on", "off"):
+            # a[1] = stable monitor id (or a plain connector name from older callers); optional a[3]=connector, a[4]=model for display.
+            # The old name-only key for the same connector is removed so one monitor never has two answers.
+            if not all(isinstance(x, str) and 0 < len(x) <= 200 and x.isprintable() for x in a[1:2] + [y for y in a[3:] if y]):
+                print("sd-settings: monitor id/name must be short printable text", file=sys.stderr); return 64
+            st = dict(d["dockStates"])
+            ent = {"visible": a[2] == "on"}
+            if len(a) > 3 and a[3]: ent["name"] = a[3]
+            if len(a) > 4 and a[4]: ent["label"] = a[4]
+            st[a[1]] = ent
+            if len(a) > 3 and a[3] and a[3] != a[1]: st.pop(a[3], None)
+            d["dockStates"] = st
+        elif a[0] == "docks-all-on" and len(a) == 1:
+            # one time, at the first start of 4.0.0-30: every screen whose dock an earlier build had switched off (usually by one stray click in Settings, with
+            # nothing left on that screen to bring it back) gets its dock again. Names and labels are kept. Never repeated: after this the choice is yours.
+            if d.get("docksRestored30") is True:
+                return 0
+            st = {}
+            for k, v in dict(d["dockStates"]).items():
+                e = dict(v) if isinstance(v, dict) else {}
+                e["visible"] = True
+                st[k] = e
+            d["dockStates"] = st
+            d["docksRestored30"] = True
+        elif a[0] in ("world-add", "world-rm") and len(a) == 2:
+            from zoneinfo import ZoneInfo
+            zs = list(d["worldZones"])
+            if a[0] == "world-add":
+                try: ZoneInfo(a[1])
+                except Exception as e:
+                    print(f"sd-settings: bad time zone {a[1]!r}: {e}", file=sys.stderr); return 64
+                if a[1] not in zs: zs.append(a[1])
+            else:
+                zs = [z for z in zs if z != a[1]]
+            d["worldZones"] = zs
+        elif a[0] == "heal-pins" and len(a) == 2:
+            # legacy migration (see shell.qml healLegacyPins): {"org.telegram": "org.telegram.desktop"}.
+            # Only rewrites a pin that is STILL the old value, keeps order, drops duplicates. Idempotent.
+            try: fix = json.loads(a[1])
+            except ValueError as e:
+                print(f"sd-settings: heal-pins needs a JSON object: {e}", file=sys.stderr); return 64
+            if not isinstance(fix, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in fix.items()):
+                print("sd-settings: heal-pins needs {old: new} strings", file=sys.stderr); return 64
+            if len(fix) > 100 or not all(clean_id(v) for v in fix.values()):
+                print("sd-settings: heal-pins replacement ids must be plain app ids", file=sys.stderr); return 64
+            healed = [fix.get(p, p) for p in d["pins"]]
+            healed = list(dict.fromkeys(healed))
+            if healed == d["pins"]:
+                return 0                     # nothing to do: do not touch the file (no rewrite loop)
+            d["pins"] = healed
+        elif a[0] == "migrate-3x" and len(a) == 1:
+            # one-way, idempotent import of what a 3.x install left in settings.json (never deletes the old keys):
+            #   dock.off.<monitor> = true  -> dockStates[<monitor>] = {visible:false}   (the "portrait stays off" choice)
+            #   size small|medium|large    -> iconSize 40|48|64        (only if iconSize was never set)
+            #   clock.format 12h|24h       -> clock24h                  (only if never set)
+            #   shortcuts {id: true}       -> webShortcuts              (only ids missing from webShortcuts)
+            if d.get("migrated3x") is True:
+                print(json.dumps({"migrated": False, "why": "already done"})); return 0
+            changed = []
+            st = dict(d["dockStates"])
+            for k, v in list(d.items()):
+                if k.startswith("dock.off.") and v is True:
+                    mon = k[len("dock.off."):]
+                    if mon and mon not in st:
+                        st[mon] = {"visible": False}; changed.append("dock off " + mon)
+            d["dockStates"] = st
+            if d.get("iconSize") in (None, 48, DEFAULTS["iconSize"]) and "size" in d and "iconSize" not in raw_keys:   # never set by the user (any past default)
+                m = {"small": 40, "medium": 48, "large": 64}.get(str(d["size"]))
+                if m and m != d["iconSize"]: d["iconSize"] = m; changed.append("iconSize %d" % m)
+            if "clock.format" in d and "clock24h" not in raw_keys:
+                d["clock24h"] = (d["clock.format"] == "24h"); changed.append("clock24h")
+            KNOWN = {"youtube": ("YouTube", "https://www.youtube.com"), "instagram": ("Instagram", "https://www.instagram.com"),
+                     "tiktok": ("TikTok", "https://www.tiktok.com"), "x": ("X", "https://x.com"),
+                     "discord": ("Discord", "https://discord.com/app"), "claude-ai": ("Claude", "https://claude.ai"),
+                     "google-gemini": ("Gemini", "https://gemini.google.com"), "deepseek": ("DeepSeek", "https://chat.deepseek.com"),
+                     "gmail": ("Gmail", "https://mail.google.com")}
+            have = {w.get("id") for w in d["webShortcuts"]}
+            sc = d.get("shortcuts") if isinstance(d.get("shortcuts"), dict) else {}
+            ws = list(d["webShortcuts"])
+            for sid, on in sc.items():
+                if on is True and sid in KNOWN:
+                    name, url = KNOWN[sid]; wid = web_id(url)
+                    if wid not in have: ws.append({"id": wid, "name": name, "url": url, "icon": ""}); have.add(wid); changed.append("shortcut " + sid)
+            d["webShortcuts"] = ws
+            d["migrated3x"] = True
+            print(json.dumps({"migrated": True, "changes": changed}))
+        elif a[0] == "set" and len(a) == 3:
+            # the Settings card sends choices as bare words (lite=on, wave=strong, clock.style=neon): not valid JSON, so keep them as text
+            key = a[1]
+            if not KEY_RE.fullmatch(key) or key in ("version", "migrated3x"):
+                print("sd-settings: %r is not a valid setting name" % key[:60], file=sys.stderr); return 64
+            if len(a[2]) > 20000:
+                print("sd-settings: value too long", file=sys.stderr); return 64
+            try: d[key] = json.loads(a[2])
+            except (ValueError, RecursionError): d[key] = a[2]
+            if key == "glassFamily":
+                # the family switch sets the dock look and the menu look together (the two can still be changed on their own afterwards)
+                fam = one_of(d[key], ("classic", "glassA", "glassB", "glassC", "glassD", "wave", "neon"), "classic")
+                d[key] = fam; d["dockStyle"] = fam; d["menuStyle"] = "glassC" if fam == "glassD" else ("glassA" if fam in ("wave", "neon") else fam)   # menus have no D and no Neon: they wear C / A
+        else:
+            print("sd-settings: bad usage", file=sys.stderr); return 64
+        save(d)
+    return 0
+
+sys.exit(main(sys.argv[1:]))

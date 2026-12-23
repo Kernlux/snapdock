@@ -1,0 +1,16 @@
+[Unit]
+Description=SnapDock desktop widgets
+After=graphical-session.target
+PartOf=graphical-session.target
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+ExecStart=/usr/bin/snapdock-widgets
+Restart=on-failure
+RestartSec=3
+TasksMax=60
+MemoryMax=600M
+MemorySwapMax=0
+
+# No [Install]: started only while you have at least one desktop widget switched on (the dock does that for you, also at login).

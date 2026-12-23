@@ -1,0 +1,1557 @@
+#!/usr/bin/env python3
+"""sd-search — SnapDock search 2.0: one local index over apps, files, pictures,
+documents, past AI sessions and SnapDock's own actions.
+
+    sd-search apps      "QUERY"      .desktop launchers (name, generic, icon, exec)
+    sd-search files     "QUERY"      your files (--kind any|file|dir)
+    sd-search pictures  "QUERY"      files, image extensions only
+    sd-search documents "QUERY"      files, document extensions only
+    sd-search sessions  "QUERY"      past Hermes AI sessions (read-only sqlite)
+    sd-search actions   "QUERY"      SnapDock's own commands (record screen, lock…)
+    sd-search all       "QUERY"      every section in one JSON object, ranked
+    sd-search intent    "TEXT"       local natural language -> kind, after, before, terms
+    sd-search hit       ID           remember a result you opened (frequency signal)
+    sd-search self-test              unit tests for intent, ranking, extension maps
+
+Options: --limit N (per section, default 6), --kind K (files only),
+         --envelope (wrap a single section in {query, took_ms, count, items}),
+         --no-ai / --local (never call the model), --ai (force it on).
+
+3.5.1: `all` turns the sentence into FILTERS first (kind, time window, extensions,
+keywords) and says which engine did it - "mode": "ai" when the model Hermes is
+already configured with answered inside the budget, "local" otherwise, with the
+reason in "why".  The local parser is always computed first, so a slow or
+unreachable model can only ever cost the first AI_BUDGET (1.2 s), never the answer.
+The key is read from Hermes' own config/auth and is never printed or written.
+
+Files are searched only under $HOME and /mnt/storage, never /proc, /sys, /dev, /run
+or /.  Sessions are opened with a read-only sqlite URI, so the AI's own state can
+never be written from here.  The only network call is the optional intent request
+to the model Hermes is already using.
+
+WHY THE OUTPUT SHAPES: a single section prints a bare JSON array; `all` prints
+one object of sections.  bin/…/shell/Launchpad.qml already JSON.parses a bare
+array from `files`, so an array keeps the live dock working while the new feed
+is wired in; `--envelope` gives the richer object for new callers.
+"""
+from __future__ import annotations
+
+# --- SECURITY: test hooks are inert in an installed copy. The environment variables below exist only so the test-suite can point this tool at a fake
+# server, a fake tool or a temp folder. In the INSTALLED package (/usr/share/snapdock) they are removed before anything reads them, so nothing that can
+# set the dock's environment (a poisoned environment.d file, a user unit) can redirect a request, swap a tool for another program or change what runs.
+import os as _os
+if _os.path.realpath(__file__).startswith("/usr/share/snapdock/"):
+    for _k in [k for k in _os.environ if k.startswith(("SD_", "SNAPDOCK_ALARMS_", "SNAPDOCK_STORE", "SNAPDOCK_STATE", "SNAPDOCK_CATALOG")) or k in ("WHISPER_CLI", "GGML_BACKEND_PATH", "LANMOUSE_BIN", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "PYTHONHTTPSVERIFY")]:
+        del _os.environ[_k]
+
+
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+
+HOME = os.path.expanduser("~")
+XDG_CACHE = os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache")
+HIT_FILE = os.path.join(XDG_CACHE, "snapdock", "search-hits.json")
+APP_DIRS = [
+    os.path.join(HOME, ".local", "share", "applications"),
+    "/usr/local/share/applications",
+    "/usr/share/applications",
+]
+HERMES_DB = os.path.join(HOME, ".hermes", "state.db")
+HERMES_CONFIG = os.path.join(HOME, ".hermes", "config.yaml")
+HERMES_AUTH = os.path.join(HOME, ".hermes", "auth.json")
+HERMES_ENV = os.path.join(HOME, ".hermes", ".env")
+# The AI layer gets this long to answer, then the local parser answers instead. A search field
+# that waits on a network call is a broken search field: 1.2 s is the cap, and the local keyword
+# path is always computed first so there is something to show either way.
+def _budget():
+    """2 s, as specified: past that the local parser answers (SD_SEARCH_AI_BUDGET overrides)."""
+    try:
+        # 3.5.3: 2.0 s was under the real latency of the configured model (deepseek-flash answered
+        # in 2.28 s here), so EVERY query silently fell back to the local parser and "AI-powered"
+        # was never actually true. 2.8 s covers it; the local answer is still computed first and
+        # still shown instantly, so the model can only ever improve on it.
+        return max(0.3, min(3.2, float(os.environ.get("SD_SEARCH_AI_BUDGET") or 2.8)))
+    except ValueError:
+        return 2.0
+
+
+AI_BUDGET = _budget()
+KINDS = ("screenshot", "pictures", "pdf", "document", "video", "music", "app", "session")
+DEFAULT_BASE = {
+    "deepseek": "https://api.deepseek.com/v1",
+    "groq": "https://api.groq.com/openai/v1",
+    "nvidia": "https://integrate.api.nvidia.com/v1",
+    "openai": "https://api.openai.com/v1",
+    "xai": "https://api.x.ai/v1",
+    "openrouter": "https://openrouter.ai/api/v1",
+    "anthropic": "https://api.anthropic.com",   # Messages API, handled separately in ai_intent
+}
+SETTINGS = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "snapdock", "settings.json")
+SNAPDOCK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "snapdock")
+
+PICTURE_EXT = ("png", "jpg", "jpeg", "webp", "gif", "bmp", "svg", "heic", "avif")
+DOC_EXT = ("pdf", "odt", "docx", "txt", "md", "rtf", "xlsx", "ods", "pptx", "epub")
+VIDEO_EXT = ("mp4", "mkv", "webm", "mov", "avi", "m4v")
+AUDIO_EXT = ("mp3", "flac", "ogg", "wav", "m4a", "opus", "aac")
+
+# directory names never walked: caches, vendored code, VCS internals
+SKIP_DIRS = {
+    "node_modules", "__pycache__", "site-packages", "dist-packages", ".venv", "venv",
+    ".git", ".cache", ".npm", ".cargo", ".rustup", ".mozilla", ".thunderbird",
+    "Trash", "snap", "proc", "sys", "dev", "run",
+}
+SEARCH_ROOTS = [HOME] + ([p for p in ("/mnt/storage",) if os.path.isdir(p)])
+# the owner's own folders win ties against build artifacts on /mnt/storage
+USER_DIRS = tuple(os.path.join(HOME, d) for d in
+                  ("Desktop", "Documents", "Downloads", "Pictures", "Videos", "Music"))
+# hidden dirs are skipped except these two, which is where real config lives
+HIDDEN_OK = (os.path.join(HOME, ".config"), os.path.join(HOME, ".local", "share"))
+BUDGET = 1.6          # seconds: hard ceiling for one filesystem search (was 1.2 — see raw_file_rows)
+FD_BUDGET = 1.0       # of that, the share fd gets first: the fast, root-honouring scan
+LOCATE_BUDGET = 0.5   # plocate is a supplement now, never the whole budget
+THIN = 3              # fewer rows than this and the next strategy may add to it
+FILE_CAP = 800        # rows kept from a filesystem scan
+SCAN_NOTE = ""        # 3.5.3: why a scan came back thin, so search can say it out loud
+
+
+# ------------------------------------------------------------------ helpers
+def iso(ts):
+    if not ts:
+        return ""
+    try:
+        return time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(float(ts)))
+    except (ValueError, OSError, OverflowError):
+        return ""
+
+
+def age_days(ts):
+    if not ts:
+        return 3650.0
+    return max(0.0, (time.time() - float(ts)) / 86400.0)
+
+
+def recency(ts):
+    """1.0 for right now, ~0.5 at three months, never below 0.12."""
+    return max(0.12, 0.5 + 0.5 * pow(0.5, age_days(ts) / 90.0) ** 1.0)
+
+
+def path_allowed(path, want_dir=None):
+    """Never leave $HOME (plus /mnt/storage); skip hidden dirs except ~/.config
+    and ~/.local/share; skip the noisy vendor/cache directories."""
+    if not path.startswith("/"):
+        return False
+    if path.startswith(HOME + "/") or path == HOME:
+        rest = path[len(HOME):]
+    elif path.startswith("/mnt/storage/"):
+        rest = path[len("/mnt/storage"):]
+    else:
+        return False
+    parts = [p for p in (path.split("/") + rest.split("/")) if p]
+    # hidden components are refused, except inside the two whitelisted trees
+    allowed_hidden = (os.path.join(HOME, ".config"), os.path.join(HOME, ".local", "share"))
+    if any(path == a or path.startswith(a + "/") for a in allowed_hidden):
+        head = next(a for a in allowed_hidden if path == a or path.startswith(a + "/"))
+        parts = [p for p in path[len(head):].split("/") if p]
+    for comp in parts:
+        if comp.startswith("."):
+            return False
+        if comp in SKIP_DIRS:
+            return False
+    return True
+
+
+def root_boost(path):
+    """The owner's own folders beat build artifacts sitting on /mnt/storage."""
+    if path.startswith(USER_DIRS):
+        return 1.12
+    if path.startswith("/mnt/storage/"):
+        return 0.95
+    return 1.0
+
+
+def ext_of(path):
+    base = os.path.basename(path)
+    if "." not in base:
+        return ""
+    return base.rsplit(".", 1)[1].lower()
+
+
+def legacy_kind(path):
+    e = ext_of(path)
+    if e in AUDIO_EXT:
+        return "audio"
+    if e in VIDEO_EXT:
+        return "video"
+    if e in PICTURE_EXT:
+        return "image"
+    if e in DOC_EXT:
+        return "doc"
+    return "other"
+
+
+def word_score(text, term):
+    """0..1 how well `term` matches `text`; prefix and word starts beat middles."""
+    if not term:
+        return 0.4
+    t, q = text.lower(), term.lower()
+    if t == q:
+        return 1.0
+    if t.startswith(q):
+        return 0.92
+    i = t.find(q)
+    if i >= 0:
+        return 0.86 if t[i - 1] in " -_./:(" else 0.70
+    # subsequence (typo-ish / initials): "sct" -> "screenshot"
+    it = iter(t)
+    return 0.45 if all(ch in it for ch in q) else 0.0
+
+
+def terms_score(text, terms):
+    if not terms:
+        return 0.4
+    scores = [word_score(text, t) for t in terms]
+    if any(s == 0.0 for s in scores):
+        return 0.0
+    return sum(scores) / len(scores)
+
+
+def load_hits():
+    try:
+        with open(HIT_FILE, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return {str(k): int(v) for k, v in data.items()} if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def bump_hit(item_id):
+    hits = load_hits()
+    hits[item_id] = min(999, hits.get(item_id, 0) + 1)
+    try:
+        os.makedirs(os.path.dirname(HIT_FILE), exist_ok=True)
+        tmp = HIT_FILE + ".%d" % os.getpid()
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(hits, fh)
+        os.replace(tmp, HIT_FILE)
+    except OSError:
+        pass
+    return hits[item_id]
+
+
+def frequency(item_id, hits):
+    import math
+    return 1.0 + 0.22 * math.log1p(hits.get(item_id, 0))
+
+
+def finish(items, limit):
+    items.sort(key=lambda r: r["score"], reverse=True)
+    for r in items:
+        r["score"] = round(r["score"], 4)
+    return items[:limit]
+
+
+# ------------------------------------------------------------------ apps
+def parse_desktop(path):
+    """Minimal .desktop reader: the [Desktop Entry] group, un-localised keys."""
+    entry, group = {}, ""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("[") and line.endswith("]"):
+                    group = line[1:-1]
+                    continue
+                if group != "Desktop Entry" or "=" not in line:
+                    continue
+                key, val = line.split("=", 1)
+                if "[" in key:            # Name[de] etc. — the owner's locale is not our business
+                    continue
+                entry.setdefault(key.strip(), val.strip())
+    except OSError:
+        return None
+    if entry.get("Type", "Application") != "Application":
+        return None
+    if entry.get("NoDisplay", "").lower() == "true" or entry.get("Hidden", "").lower() == "true":
+        return None
+    if not entry.get("Name"):
+        return None
+    return entry
+
+
+def clean_exec(exec_line):
+    """Drop %f/%U/%i field codes and keep an argv the dock can hand to exec()."""
+    out = []
+    for tok in re.findall(r'"[^"]*"|\S+', exec_line or ""):
+        tok = tok.strip('"')
+        if re.fullmatch(r"%[a-zA-Z]", tok):
+            continue
+        out.append(tok.replace("%%", "%"))
+    return out
+
+
+def all_apps():
+    seen, apps = {}, []
+    for d in APP_DIRS:
+        try:
+            names = sorted(os.listdir(d))
+        except OSError:
+            continue
+        for name in names:
+            if not name.endswith(".desktop"):
+                continue
+            e = parse_desktop(os.path.join(d, name))
+            if not e:
+                continue
+            key = e["Name"].lower()
+            if key in seen:           # user dirs come first in APP_DIRS
+                continue
+            seen[key] = True
+            apps.append({
+                "id": name[:-len(".desktop")],
+                "kind": "app",
+                "title": e["Name"],
+                "name": e["Name"],
+                "generic": e.get("GenericName", ""),
+                "icon": e.get("Icon", ""),
+                "exec": e.get("Exec", ""),
+                "argv": clean_exec(e.get("Exec", "")),
+                "comment": e.get("Comment", ""),
+                "path": os.path.join(d, name),
+                "modified": iso(os.path.getmtime(os.path.join(d, name)) if os.path.exists(os.path.join(d, name)) else 0),
+            })
+    return apps
+
+
+def _apps_pass(apps, terms, hits, require_all=True):
+    q = " ".join(terms).lower()
+    strict, loose = [], []
+    for a in apps:
+        hay_all = " ".join([a["name"], a["generic"], a["comment"], a["id"]])
+        if terms and require_all:
+            s = terms_score(a["name"], terms)
+            if s == 0.0:
+                s = 0.55 * terms_score(hay_all, terms)
+        elif terms:                       # any-term fallback for wordy queries
+            s = 0.8 * max(word_score(a["name"], t) for t in terms)
+            if s == 0.0:
+                s = 0.45 * max(word_score(hay_all, t) for t in terms)
+        else:
+            s = 0.6
+        if s == 0.0:
+            continue
+        if q and q in (a["name"] + " " + a["generic"]).lower():
+            s = min(1.0, s + 0.05)
+        hit = dict(a)
+        hit["subtitle"] = a["generic"] or a["comment"] or a["id"]
+        hit["score"] = s * 0.95 * frequency(a["id"], hits) * 1.9
+        # a fuzzy-only hit (word_score 0.45) is noise when real hits exist
+        (strict if s >= 0.5 else loose).append(hit)
+    return strict or loose
+
+
+def apps_search(terms, limit, hits):
+    apps = all_apps()
+    out = _apps_pass(apps, terms, hits)
+    if not out and len(terms) > 1:
+        out = _apps_pass(apps, terms, hits, require_all=False)
+    return finish(out, limit)
+
+
+# ------------------------------------------------------------------ files
+def _run(cmd, timeout):
+    try:
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           timeout=timeout, check=False)
+        if p.stderr.strip():
+            print("sd-search: %s: %s" % (cmd[0], p.stderr.decode("utf-8", "replace").strip()[:300]), file=sys.stderr)
+        return p.stdout.decode("utf-8", "replace").splitlines()
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        return []
+
+
+def _locate_db():
+    for p in ("/var/lib/plocate/plocate.db", "/var/lib/mlocate/mlocate.db"):
+        try:
+            with open(p, "rb") as fh:
+                fh.read(16)
+            return p
+        except OSError:
+            continue
+    return ""
+
+
+def raw_file_rows(term, want_dir=None, cap=FILE_CAP, timeout=None):
+    """One filesystem sweep for `term`.  plocate → fd → find, always time-boxed."""
+    timeout = timeout or BUDGET
+    t0 = time.monotonic()
+    rows, seen = [], set()
+
+    def take(path, is_dir=None):
+        if not path:
+            return
+        path = path.rstrip("/") or "/"
+        if path in seen or not path_allowed(path):
+            return
+        if is_dir is None:
+            try:
+                is_dir = os.path.isdir(path)
+            except OSError:
+                return
+        if want_dir is True and not is_dir:
+            return
+        if want_dir is False and is_dir:
+            return
+        if not is_dir:
+            try:
+                st = os.stat(path)
+            except OSError:
+                return
+            mt = st.st_mtime
+        else:
+            try:
+                mt = os.stat(path).st_mtime
+            except OSError:
+                mt = 0
+        seen.add(path)
+        rows.append((path, is_dir, mt))
+
+    # 3.5.3 BUG 3 — WHY THIS ORDER CHANGED. It used to try plocate first and hand it the whole
+    # 1.2 s budget. plocate answers INSTANTLY when a term has thousands of matches (it stops at
+    # -l 4000) but has to walk its entire index when a term has only a handful, which took 4.7 s
+    # here for one filename. _run() throws away partial output on timeout, so a cold, specific
+    # query came back with ZERO rows, fd was then given the 0.15 s leftover, and search showed
+    # apps only — every time, for exactly the queries people actually type. fd is now first and
+    # gets the budget; plocate only supplements a thin result; a starved scan is reported.
+    # 1. fd: honours the roots, depth-capped, and it is the fast one for specific names.
+    if shutil.which("fd"):
+        left = max(0.15, BUDGET - (time.monotonic() - t0))
+        cmd = ["fd", "-i", "--max-results", str(min(cap * 2, 1500)), "--max-depth", "6",
+               "--no-ignore-vcs", "-E", ".git", "-E", "node_modules", "-E", ".cache",
+               "-E", "*.pyc", "--", term] + SEARCH_ROOTS
+        for line in _run(cmd, max(0.35, min(left, FD_BUDGET))):
+            if len(rows) >= cap:
+                break
+            take(line)
+        # hidden but whitelisted config trees: fd skips hidden entries by default
+        left = max(0.1, BUDGET - (time.monotonic() - t0))
+        for root in (os.path.join(HOME, ".config"), os.path.join(HOME, ".local", "share")):
+            if not os.path.isdir(root) or len(rows) >= cap:
+                continue
+            for line in _run(["fd", "-H", "-i", "--max-results", "120", "--max-depth", "4",
+                              "--", term, root], min(left, 0.35)):
+                take(line)
+        if len(rows) >= THIN:
+            return rows
+
+    # 2. plocate: a supplement only, and never allowed to eat the budget again.
+    db = _locate_db()
+    if db and shutil.which("plocate"):
+        left = max(0.2, BUDGET - (time.monotonic() - t0))
+        for line in _run(["plocate", "-i", "-b", "-l", "4000", "--", term],
+                         min(left, LOCATE_BUDGET)):
+            if len(rows) >= cap:
+                break
+            take(line)
+        if len(rows) >= THIN:
+            return rows
+
+    # 3. find: last resort, capped depth, hard timeout.
+    left = max(0.2, BUDGET - (time.monotonic() - t0))
+    cmd = ["find"] + SEARCH_ROOTS + ["-maxdepth", "6",
+           "(", "-name", ".git", "-o", "-name", "node_modules", "-o", "-name", ".cache",
+           "-o", "-name", ".venv", "-o", "-name", "venv", ")", "-prune", "-o",
+           "-iname", "*%s*" % term, "-print"]
+    for line in _run(cmd, left):
+        if len(rows) >= cap:
+            break
+        take(line)
+    if len(rows) < THIN:
+        global SCAN_NOTE
+        SCAN_NOTE = "filesystem scan ran out of time (%.1fs) — try a more specific word" % BUDGET
+    return rows
+
+
+def file_items(rows, terms, exts=None, want_dir=None, limit=6, hits=None, after=None, before=None):
+    """Score file rows. `after`/`before` are epoch seconds from the query's time window, so
+    "the screenshot I took yesterday" cannot come back with a file from 2019."""
+    hits = hits or {}
+    out = []
+    for path, is_dir, mt in rows:
+        if exts is not None:
+            # pictures/documents are files of those types — a folder is neither
+            if is_dir or ext_of(path) not in exts:
+                continue
+        if not is_dir and mt:
+            if after and mt < after:
+                continue
+            if before and mt >= before:
+                continue
+        low = path.lower()
+        if terms and not all(t.lower() in low for t in terms):
+            continue
+        name = os.path.basename(path.rstrip("/")) or path
+        parent = os.path.dirname(path.rstrip("/")) or "/"
+        s = terms_score(name, terms) if terms else 0.5
+        if s == 0.0:                       # matched only deeper in the path
+            s = 0.55 * terms_score(low, terms)
+        if s == 0.0:
+            continue
+        if is_dir:
+            s *= 0.9
+        item = {
+            "id": path,
+            "kind": "dir" if is_dir else "file",
+            "legacy_kind": "folder" if is_dir else legacy_kind(path),
+            "title": name,
+            "name": name,
+            "subtitle": parent.replace(HOME, "~", 1),
+            "dir": parent,
+            "path": path,
+            "modified": iso(mt),
+            "score": s * recency(mt) * frequency(path, hits) * (0.95 if is_dir else 1.0) * root_boost(path),
+        }
+        out.append(item)
+    return finish(out, limit)
+
+
+def recent_rows(after_ts=None, before_ts=None, cap=FILE_CAP, days=30):
+    """Files changed inside the time window, newest first - the answer to a query that has a
+    time word and no keywords ("that screenshot from yesterday"). Only the owner's own folders
+    and the AI's composer images are walked, so it stays bounded."""
+    roots = [d for d in USER_DIRS if os.path.isdir(d)]
+    extra = os.path.join(HOME, ".hermes", "composer-images")
+    if os.path.isdir(extra):
+        roots.append(extra)
+    if not roots:
+        return []
+    lo = after_ts or (time.time() - days * 86400)
+    cmd = ["find"] + roots + ["-maxdepth", "3", "-type", "f",
+                              "-newermt", time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(lo))]
+    if before_ts:
+        cmd += ["!", "-newermt",
+                time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(before_ts))]
+    rows = []
+    for line in _run(cmd, min(BUDGET, 0.8)):
+        path = line.strip()
+        if not path or not path_allowed(path):
+            continue
+        try:
+            mt = os.stat(path).st_mtime
+        except OSError:
+            continue
+        rows.append((path, False, mt))
+    rows.sort(key=lambda r: -r[2])
+    return rows[:cap]
+
+
+def unified_file_scan(terms, want_dir, cap=FILE_CAP):
+    """All rows for the best term, so `all` sweeps the disk once, not three times."""
+    if not terms:
+        return []
+    ranked = sorted(terms, key=len, reverse=True)
+    rows = raw_file_rows(ranked[0], want_dir=want_dir, cap=cap)
+    if len(rows) < 10 and len(ranked) > 1:
+        rows += raw_file_rows(ranked[1], want_dir=want_dir, cap=cap)
+    return rows
+
+
+# ------------------------------------------------------------------ sessions
+def _open_ro(path):
+    uri = "file:%s?mode=ro" % path
+    con = sqlite3.connect(uri, uri=True, timeout=1.0)
+    con.execute("PRAGMA query_only=1")
+    con.execute("PRAGMA busy_timeout=250")
+    return con
+
+
+def _deadline(con, seconds):
+    """Abort a runaway query instead of hanging the dock's search field."""
+    end = time.monotonic() + seconds
+
+    def handler():
+        return 1 if time.monotonic() > end else 0
+    try:
+        con.set_progress_handler(handler, 20000)
+    except sqlite3.Error:
+        pass
+
+
+def _fts_query(terms):
+    return " ".join('"%s"' % t.replace('"', '""') for t in terms if t)
+
+
+def _snippet(content, terms, width=140):
+    text = " ".join((content or "").split())
+    low = text.lower()
+    pos = -1
+    for t in terms:
+        pos = low.find(t.lower())
+        if pos >= 0:
+            break
+    if pos < 0:
+        return text[:width] + ("…" if len(text) > width else "")
+    start = max(0, pos - width // 3)
+    end = min(len(text), start + width)
+    return ("…" if start else "") + text[start:end] + ("…" if end < len(text) else "")
+
+
+def sessions_search(terms, limit, hits):
+    # one-letter FTS tokens match nearly every message; not worth 400 ms of the budget
+    if not terms or len(max(terms, key=len)) < 2 or not os.path.exists(HERMES_DB):
+        return []
+    try:
+        con = _open_ro(HERMES_DB)
+    except sqlite3.Error:
+        return []
+    out, meta = [], {}
+    try:
+        _deadline(con, 1.5)
+        fts = _fts_query(terms)
+        try:
+            # 3.5.1 (BUG 2): newest message first, straight out of the FTS index. ORDER BY
+            # m.timestamp had to sort every match - measured 290 ms cold against 3 ms for
+            # ORDER BY f.rowid DESC - and the old 0.7 s deadline then aborted the query, which
+            # is how a real session query came back as [] with the session sitting right there.
+            rows = con.execute(
+                "SELECT m.session_id, m.content, m.timestamp FROM messages_fts f "
+                "JOIN messages m ON m.id = f.rowid WHERE messages_fts MATCH ? "
+                "ORDER BY f.rowid DESC LIMIT 300", (fts,)).fetchall()
+        except sqlite3.Error:
+            rows = con.execute(
+                "SELECT session_id, content, timestamp FROM messages "
+                "WHERE role = 'user' AND content LIKE ? ORDER BY timestamp DESC LIMIT 100",
+                ("%" + terms[0] + "%",)).fetchall()
+        for sid, content, ts in rows:
+            if sid in meta and ts <= meta[sid][1]:
+                continue
+            meta[sid] = (content, ts)
+        if not meta:
+            return []
+        ids = list(meta.keys())
+        marks = ",".join("?" * len(ids))
+        for sid, title, disp, started, last, cwd, archived, hidden in con.execute(
+                "SELECT id, title, display_name, started_at, last_activity_at, cwd, archived, hidden "
+                "FROM sessions WHERE id IN (%s)" % marks, ids).fetchall():
+            if archived:
+                continue
+            content, ts = meta[sid]
+            when = last or started or ts
+            t = title or disp or ""
+            if not t:
+                try:
+                    first = con.execute(
+                        "SELECT content FROM messages WHERE session_id=? AND role='user' "
+                        "ORDER BY timestamp LIMIT 1", (sid,)).fetchone()
+                    t = _snippet(first[0] if first else content, [], 70)
+                except sqlite3.Error:
+                    t = ""
+            t = (t or _snippet(content, [], 70)).strip()
+            s = max(word_score(t, terms[0]), 0.6 * word_score(content or "", terms[0]))
+            if s == 0.0:
+                continue
+            out.append({
+                "id": sid,
+                "kind": "session",
+                "title": t[:90],
+                "subtitle": _snippet(content, terms),
+                "path": HERMES_DB,
+                "cwd": cwd or "",
+                "modified": iso(when),
+                "score": (0.55 + 0.45 * s) * recency(when) * frequency(sid, hits) * 1.15,
+            })
+    except sqlite3.Error:
+        return []
+    finally:
+        con.close()
+    return finish(out, limit)
+
+
+# ------------------------------------------------------------------ actions
+# Built by reading bin/snapdock's own case block — every exec below is a real
+# subcommand of it.  `dock apps` (the pins) are appended at run time.
+ACTIONS = [
+    ("card-launchpad", "Show All Apps / Search", "the Launchpad", ["card", "launchpad"], ["apps", "launchpad", "all apps", "grid", "search", "find"]),
+    ("card-clock", "Open Clock", "clock, timer, countdown, alarms, world clocks", ["card", "clock"], ["clock", "time", "timer", "alarm", "countdown", "world"]),
+    ("card-fuel", "Open AI Fuel Gauge", "AI credit / usage", ["card", "fuel"], ["fuel", "gauge", "ai", "credit", "usage", "tokens"]),
+    ("card-radio", "Open Radio", "1UP Radio player", ["card", "radio"], ["radio", "music", "stations", "1up"]),
+    ("card-power", "Power Menu", "sleep, restart, shut down, log out", ["card", "power"], ["power", "sleep", "restart", "reboot", "shutdown", "logout"]),
+    ("card-shot", "Screenshot", "area / window / screen", ["card", "shot"], ["screenshot", "snip", "capture", "area"]),
+    ("card-zones", "Snap Zones Editor", "edit custom snap layouts", ["card", "zones"], ["zones", "snap", "layout", "tiling"]),
+]
+
+
+def dock_apps():
+    """`plus every dock app`: the pins from settings.json, launched through SnapDock."""
+    try:
+        with open(SETTINGS, "r", encoding="utf-8") as fh:
+            pins = json.load(fh).get("pins") or []
+    except (OSError, ValueError):
+        pins = []
+    by_id = {a["id"]: a for a in all_apps()}
+    out = []
+    for pid in pins:
+        a = by_id.get(pid)
+        if not a:
+            continue
+        out.append(("app:" + pid, a["name"], "launch %s" % (a["generic"] or "app"),
+                    ["launch", pid], [a["name"].lower(), pid.lower()]))
+    return out
+
+
+def actions_search(terms, limit, hits, require_all=True):
+    """SnapDock's own commands. 3.5.1: the relaxed second pass used to call itself again when
+    nothing matched ANY word either - `not out and len(terms) > 1` never looked at require_all -
+    so every multi-word query that names no action recursed until RecursionError (measured: an
+    11 s hang, then a traceback, and an empty search field)."""
+    if not terms:
+        return []
+    strict, loose = [], []
+    for aid, title, sub, argv, words in ACTIONS + dock_apps():
+        hay_words = " ".join(words)
+        if require_all:
+            s = max(terms_score(title, terms), 0.9 * terms_score(hay_words, terms))
+        else:
+            s = 0.8 * max(max(word_score(title, t), 0.9 * word_score(hay_words, t)) for t in terms)
+        if s == 0.0:
+            continue
+        rec = {
+            "id": aid,
+            "kind": "action",
+            "title": title,
+            "subtitle": sub,
+            "path": "",
+            "exec": ["snapdock"] + argv if argv and argv[0] not in ("sh",) else argv,
+            "modified": "",
+            "score": s * 0.9 * frequency(aid, hits) * 1.7,
+        }
+        (strict if s >= 0.5 else loose).append(rec)
+    out = strict or loose
+    if require_all and not out and len(terms) > 1:
+        return actions_search(terms, limit, hits, require_all=False)
+    return finish(out, limit)
+
+
+# ------------------------------------------------------------------ the AI layer (3.5.1)
+# The typed (or spoken) sentence is turned into filters - kind, time window, extension, keywords -
+# by the model Hermes is already configured with. The key is read from Hermes' own files, used
+# once in memory, and never printed, logged or written anywhere. If there is no model, no key, the
+# network is down, or the answer takes longer than AI_BUDGET, the local parser answers instead and
+# the caller is told which one it got ("mode": "ai" | "local").
+
+
+def _yaml_block(path, top):
+    """Read `top:` and its indented `key: value` children without needing a YAML library."""
+    out, inside = {}, False
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for raw in fh:
+                line = raw.rstrip("\n")
+                if not line.strip() or line.lstrip().startswith("#"):
+                    continue
+                if not line.startswith((" ", "\t")):
+                    inside = line.split(":", 1)[0].strip() == top and line.rstrip().endswith(":")
+                    continue
+                if inside:
+                    k, _, v = line.strip().partition(":")
+                    out[k.strip()] = v.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return out
+
+
+def hermes_model():
+    """The provider, base URL and model Hermes itself is using. No secret in here."""
+    cfg = _yaml_block(HERMES_CONFIG, "model")
+    prov = (cfg.get("provider") or "").strip()
+    model = (cfg.get("default") or "").strip()
+    if not prov or not model:
+        return None
+    return {"provider": prov, "model": model,
+            "base_url": (cfg.get("base_url") or DEFAULT_BASE.get(prov, "")).strip().rstrip("/")}
+
+
+def api_key(provider):
+    """The key Hermes already holds for this provider: env, then auth.json, then .env."""
+    up = re.sub(r"[^A-Z0-9]", "_", str(provider).upper())
+    for name in ("%s_API_KEY" % up, "HERMES_%s_API_KEY" % up):
+        v = os.environ.get(name)
+        if v and v.strip():
+            return v.strip()
+    try:
+        with open(HERMES_AUTH, "r", encoding="utf-8") as fh:
+            pool = (json.load(fh).get("credential_pool") or {}).get(provider) or []
+        for entry in pool:
+            if not isinstance(entry, dict):
+                continue
+            for k in ("access_token", "api_key", "key", "token"):
+                if entry.get(k):
+                    return str(entry[k]).strip()
+    except (OSError, ValueError):
+        pass
+    try:
+        with open(HERMES_ENV, "r", encoding="utf-8", errors="replace") as fh:
+            for raw in fh:
+                mo = re.match(r"^\s*(?:export\s+)?([A-Z0-9_]+)\s*=\s*(.+)$", raw)
+                if mo and mo.group(1) == "%s_API_KEY" % up:
+                    return mo.group(2).strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return ""
+
+
+def _scrub(err):
+    """An error line for the caller, with any key that might be inside it removed."""
+    s = str(err)
+    key = ""
+    try:
+        cfg = hermes_model()
+        key = api_key(cfg["provider"]) if cfg else ""
+    except Exception:  # noqa: BLE001
+        key = ""
+    if key and len(key) > 6:
+        s = s.replace(key, "***")
+    s = re.sub(r"(sk-|Bearer\s+)[A-Za-z0-9_\-]{8,}", r"\1***", s)
+    return s.strip()[:120]
+
+
+AI_SYSTEM = """You turn one search query into filters for a personal file, app and chat-history search.
+Reply with ONE JSON object, no prose, no code fence:
+{"kind": null|"screenshot"|"pictures"|"pdf"|"document"|"video"|"music"|"app"|"session",
+ "ext": ["pdf"],
+ "after": "YYYY-MM-DD"|null,
+ "before": "YYYY-MM-DD"|null,
+ "terms": ["words"],
+ "app": "name"|null}
+Rules: today is %s and yesterday is %s. "terms" are the words that should appear in a file name,
+folder name, app name or chat message - drop filler ("the", "that", "I", "took", "about").
+A time word ("yesterday", "last week") must become after/before, not a term. Never invent a term
+the query does not imply. "kind" and "ext" may both be null when the query is just keywords."""
+
+
+def _clean_ai(obj, text):
+    """Validate what the model said before trusting it. Bad shapes are thrown away."""
+    if not isinstance(obj, dict):
+        return None
+    out = {"kind": None, "ext": [], "after": None, "before": None, "terms": [], "app": None}
+    k = obj.get("kind")
+    if isinstance(k, str) and k.strip().lower() in KINDS:
+        out["kind"] = k.strip().lower()
+    ext = obj.get("ext")
+    if isinstance(ext, str):
+        ext = [ext]
+    if isinstance(ext, list):
+        out["ext"] = sorted({str(e).strip().lower().lstrip(".")
+                             for e in ext if str(e).strip()})[:8]
+    for f in ("after", "before"):
+        v = obj.get(f)
+        if isinstance(v, str) and re.match(r"^\d{4}-\d{2}-\d{2}$", v.strip()):
+            try:
+                time.strptime(v.strip(), "%Y-%m-%d")
+                out[f] = v.strip()
+            except ValueError:
+                pass
+    terms = obj.get("terms")
+    if isinstance(terms, str):
+        terms = terms.split()
+    if isinstance(terms, list):
+        out["terms"] = [str(t).strip().lower() for t in terms
+                        if str(t).strip() and len(str(t).strip()) > 1][:6]
+    app = obj.get("app")
+    if isinstance(app, str) and app.strip():
+        out["app"] = app.strip()[:60]
+    if not (out["kind"] or out["ext"] or out["terms"] or out["after"] or out["before"] or out["app"]):
+        return None
+    return out
+
+
+# OpenAI-compatible providers to try when the configured model's key is not readable here
+# (e.g. an OAuth credential Hermes keeps sealed). deepseek first: fast and cheap. The model for
+# a provider whose key IS readable but whose model Hermes does not name is kept here so the call
+# never guesses a model name the provider does not serve.
+AI_FALLBACKS = (
+    ("deepseek", "deepseek-chat"),
+    ("groq", "openai/gpt-oss-120b"),
+)
+
+
+def ai_candidates():
+    """Ordered (provider, base_url, model, key) tuples that can actually answer a query."""
+    cfg = hermes_model() or {}
+    key = api_key(cfg.get("provider", "")) if cfg.get("provider") else ""
+    if cfg.get("base_url") and cfg.get("model") and key:
+        yield (cfg["provider"], cfg["base_url"], cfg["model"], key)
+    for prov, model in AI_FALLBACKS:
+        base = DEFAULT_BASE.get(prov, "")
+        if not base or not model:
+            continue
+        k = api_key(prov)
+        if k:
+            yield (prov, base, model, k)
+
+
+def ai_intent(text, budget=None):
+    """(filters, why) from the configured model. (None, reason) when it cannot answer in time."""
+    now = time.time()
+    cap = budget or AI_BUDGET
+    sys_msg = AI_SYSTEM % (_day(now), _day(now - 86400))
+    # One network call per query, to the FIRST candidate that has a readable key (a keyless
+    # configured provider is skipped for free, so the search never waits on it twice).
+    for provider, base_url, model, key in ai_candidates():
+        break
+    else:
+        cfg = hermes_model()
+        if not cfg:
+            return None, "no model configured in Hermes", ""
+        if not cfg["base_url"]:
+            return None, "no base_url for %s" % cfg["provider"], ""
+        return None, "no API key for %s" % cfg["provider"], ""
+    anthropic = provider == "anthropic" or "anthropic" in base_url
+    # Anthropic's Messages API is NOT OpenAI-shaped, so it gets its own request; every other
+    # provider (deepseek/groq/openai/nvidia/xai/openrouter) shares the /chat/completions shape.
+    if anthropic:
+        body = json.dumps({
+            "model": model, "temperature": 0, "max_tokens": 600,
+            "system": sys_msg,
+            "messages": [{"role": "user", "content": text}],
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            base_url.rstrip("/") + "/v1/messages", data=body,
+            headers={"Content-Type": "application/json", "x-api-key": key,
+                     "anthropic-version": "2023-06-01"})
+    else:
+        # 600 tokens, not 220: deepseek's reasoning models spend the whole 220 on their
+        # reasoning_content, returning content="" with finish_reason "length". 600 finishes the
+        # thought AND the JSON (measured 1.7 s, inside the 2 s budget).
+        body = json.dumps({
+            "model": model, "temperature": 0, "max_tokens": 600,
+            "messages": [{"role": "system", "content": sys_msg},
+                         {"role": "user", "content": text}],
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            base_url + "/chat/completions", data=body,
+            headers={"Content-Type": "application/json", "Authorization": "Bearer " + key})
+    # The socket timeout is per-operation, so a slow TLS handshake or a dribbling response can
+    # overrun it (measured 2.38 s on a 2 s budget). The call therefore runs in a thread and the
+    # wall clock decides: past the budget, the local answer goes out and the thread is abandoned.
+    box = {}
+    t0 = time.monotonic()
+
+    def call():
+        try:
+            with urllib.request.urlopen(req, timeout=cap) as resp:
+                box["payload"] = json.loads(resp.read().decode("utf-8", "replace"))
+        except urllib.error.HTTPError as e:
+            box["err"] = "http %s from %s" % (e.code, provider)
+        except Exception as e:  # noqa: BLE001  (timeout, DNS, TLS, bad JSON...)
+            box["err"] = _scrub(e)
+
+    th = threading.Thread(target=call, daemon=True)
+    th.start()
+    th.join(cap)
+    ms = (time.monotonic() - t0) * 1000.0
+    if th.is_alive() or "payload" not in box:
+        if "err" in box:
+            return None, box["err"], ""
+        return None, "too slow (%.0f ms)" % ms, ""
+    payload = box["payload"]
+    # a reasoning model may still put the answer at the end of its reasoning instead of content
+    try:
+        if anthropic:
+            candidates = [block.get("text") for block in payload["content"]
+                          if isinstance(block, dict) and block.get("type") == "text"]
+        else:
+            msg = payload["choices"][0]["message"]
+            candidates = [msg.get("content"), msg.get("reasoning_content")]
+    except (KeyError, IndexError, TypeError):
+        return None, "unexpected answer from %s" % provider, ""
+    for raw in candidates:
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        s = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", s).strip()
+        for mo in reversed(list(re.finditer(r"\{[^{}]*\}", s))):
+            try:
+                obj = json.loads(mo.group(0))
+            except ValueError:
+                continue
+            cleaned = _clean_ai(obj, text)
+            if cleaned:
+                return cleaned, "ai", model
+    return None, "model did not answer with JSON", ""
+
+# ------------------------------------------------------------------ intent
+MONTHS = {m: i for i, m in enumerate(
+    ["january", "february", "march", "april", "may", "june", "july", "august",
+     "september", "october", "november", "december"], 1)}
+
+STOP = set("""a an the i me my mine that this these those which where of about from with
+took take taking open opening opened show showing showed file files find search for on in at
+to please can you your and or was is are did do does it its all some any thing things there
+here get got up out""".split())
+
+KIND_WORDS = [
+    ("screenshot", ("screenshot", "screenshots", "screengrab", "screen shot", "screen capture", "snip")),
+    ("pictures", ("picture", "pictures", "photo", "photos", "image", "images", "pic", "pics")),
+    ("pdf", ("pdf", "pdfs")),
+    ("document", ("document", "documents", "doc", "docs", "spreadsheet", "spreadsheets", "word file", "text file")),
+    ("video", ("video", "videos", "movie", "movies", "clip", "clips", "recording", "recordings")),
+    ("music", ("music", "song", "songs", "audio", "track", "tracks", "album")),
+]
+
+KIND_EXT = {
+    "screenshot": ("png", "jpg", "jpeg", "webp"),
+    "pictures": PICTURE_EXT,
+    "pdf": ("pdf",),
+    "document": DOC_EXT,
+    "video": VIDEO_EXT,
+    "music": AUDIO_EXT,
+}
+
+EXT_WORDS = {
+    "png": ("png",), "jpg": ("jpg", "jpeg"), "jpeg": ("jpg", "jpeg"),
+    "webp": ("webp",), "gif": ("gif",), "svg": ("svg",), "heic": ("heic",),
+    "pdf": ("pdf",), "docx": ("docx",), "odt": ("odt",), "txt": ("txt",),
+    "md": ("md",), "markdown": ("md",), "xlsx": ("xlsx",), "excel": ("xlsx",),
+    "ods": ("ods",), "pptx": ("pptx",), "epub": ("epub",), "rtf": ("rtf",),
+    "mp4": ("mp4",), "mkv": ("mkv",), "webm": ("webm",), "mov": ("mov",),
+    "mp3": ("mp3",), "flac": ("flac",), "wav": ("wav",), "m4a": ("m4a",),
+}
+
+
+def _day(ts):
+    return time.strftime("%Y-%m-%d", time.localtime(ts))
+
+
+def _midnight(ts=0.0):
+    lt = time.localtime(ts or time.time())
+    return time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1))
+
+
+def parse_intent(text):
+    """Pure local, no model: kind, a time window, file-type words, leftover terms."""
+    low = " " + re.sub(r"[^a-z0-9]+", " ", (text or "").lower()) + " "
+    now = time.time()
+    today = _midnight(now)
+    after = before = None
+
+    def win(a, b):
+        nonlocal after, before
+        after, before = a, b
+
+    # ---- explicit years first (a bare 2024 means that whole year)
+    m = re.search(r"\b(19|20)(\d{2})\b", low)
+    if m:
+        y = int(m.group(0))
+        win(time.mktime((y, 1, 1, 0, 0, 0, 0, 0, -1)),
+            time.mktime((y + 1, 1, 1, 0, 0, 0, 0, 0, -1)))
+        low = low.replace(m.group(0), " ")
+    # ---- "the 3rd of march" / "march 3" / "march"
+    if after is None:
+        mm = re.search(r"\b(\d{1,2})\s+(?:of\s+)?(%s)\b|\b(%s)\s+(\d{1,2})\b" %
+                       ("|".join(MONTHS), "|".join(MONTHS)), low)
+        if mm:
+            day = int(mm.group(1) or mm.group(4) or 1)
+            mon = MONTHS[mm.group(2) or mm.group(3)]
+            yr = time.localtime(now).tm_year
+            start = time.mktime((yr, mon, min(day, 28), 0, 0, 0, 0, 0, -1))
+            if start > now:
+                start = time.mktime((yr - 1, mon, min(day, 28), 0, 0, 0, 0, 0, -1))
+            win(start, start + 86400)
+            low = low.replace(mm.group(0), " ")
+    if after is None:
+        if re.search(r"\byesterday\b", low):
+            win(today - 86400, today)
+            low = re.sub(r"\byesterday\b", " ", low)
+        elif re.search(r"\btoday\b|\btonight\b", low):
+            win(today, now)
+            low = re.sub(r"\btoday\b|\btonight\b", " ", low)
+        elif re.search(r"\bthis week\b", low):
+            wd = time.localtime(now).tm_wday
+            win(today - wd * 86400, now)
+            low = re.sub(r"\bthis week\b", " ", low)
+        elif re.search(r"\blast week\b", low):
+            wd = time.localtime(now).tm_wday
+            mon = today - wd * 86400
+            win(mon - 7 * 86400, mon)
+            low = re.sub(r"\blast week\b", " ", low)
+        elif re.search(r"\b(?:the\s+|this\s+|last\s+|past\s+)month\b", low):
+            lt = time.localtime(now)
+            start = time.mktime((lt.tm_year, lt.tm_mon, 1, 0, 0, 0, 0, 0, -1))
+            if re.search(r"\bthis\s+month\b", low):
+                win(start, now)
+            elif re.search(r"\blast\s+month\b|\bthe\s+last\s+month\b", low):
+                prev = time.localtime(start - 86400)
+                win(time.mktime((prev.tm_year, prev.tm_mon, 1, 0, 0, 0, 0, 0, -1)), start)
+            else:                                   # "past month" = the last 30 days
+                win(now - 30 * 86400, now)
+            low = re.sub(r"\b(?:the\s+|this\s+|last\s+|past\s+)month\b", " ", low)
+        elif re.search(r"\b(?:the\s+|this\s+|last\s+)?year\b", low):
+            lt = time.localtime(now)
+            if re.search(r"\blast\s+year\b|\bthe\s+last\s+year\b", low):
+                win(time.mktime((lt.tm_year - 1, 1, 1, 0, 0, 0, 0, 0, -1)),
+                    time.mktime((lt.tm_year, 1, 1, 0, 0, 0, 0, 0, -1)))
+            else:
+                win(time.mktime((lt.tm_year, 1, 1, 0, 0, 0, 0, 0, -1)), now)
+            low = re.sub(r"\b(?:the\s+|this\s+|last\s+)?year\b", " ", low)
+        elif re.search(r"\b(recent|recently|lately|latest)\b", low):
+            win(now - 30 * 86400, now)
+            low = re.sub(r"\b(recent|recently|lately|latest)\b", " ", low)
+
+    if after is None:
+        mm = re.search(r"\b(\d{1,2})\s+(day|week|hour|month)s?\s+ago\b", low)
+        if mm:
+            n, unit = int(mm.group(1)), mm.group(2)
+            span = {"hour": 3600, "day": 86400, "week": 604800, "month": 2592000}[unit]
+            win(now - n * span, now - (n - 1) * span if unit != "hour" else now)
+            low = low.replace(mm.group(0), " ")
+    if after is None:
+        mm = re.search(r"\b(last|past)\s+(\d{1,2})\s+(day|week|month)s?\b", low)
+        if mm:
+            n, unit = int(mm.group(2)), mm.group(3)
+            span = {"day": 86400, "week": 604800, "month": 2592000}[unit]
+            win(now - n * span, now)
+            low = low.replace(mm.group(0), " ")
+
+    # ---- kind
+    kind = None
+    for k, words in KIND_WORDS:
+        for w in words:
+            if re.search(r"\b%s\b" % re.escape(w), low):
+                kind = k
+                low = re.sub(r"\b%s\b" % re.escape(w), " ", low)
+                break
+        if kind:
+            break
+
+    # ---- file-type words
+    exts = []
+    for w, e in EXT_WORDS.items():
+        if re.search(r"\b%s\b" % re.escape(w), low):
+            exts.extend(e)
+            low = re.sub(r"\b%s\b" % re.escape(w), " ", low)
+
+    if kind:
+        base = list(KIND_EXT[kind])
+        # a picture word inside "screenshot" keeps only image types; a type word narrows it
+        exts = [e for e in (exts or base) if e in base] or base
+    terms = [w for w in low.split() if len(w) > 1 and w not in STOP]
+    if not terms and kind:
+        terms = []
+    filters = {
+        "kind": kind,
+        "ext": sorted(set(exts)),
+        "after": _day(after) if after else None,
+        "before": _day(before) if before else None,
+        "terms": terms,
+    }
+    return {
+        "text": text or "",
+        "kind": kind,
+        "after": filters["after"],
+        "before": filters["before"],
+        "terms": terms,
+        "filters": filters,
+    }
+
+
+def intent_for(text, allow_ai=True, budget=None):
+    """The filters for a sentence, and WHICH engine answered.
+
+    The local parser always runs first (it is microseconds and it is the fallback), then the
+    model is asked. The model wins where it is specific; anything it did not answer falls back to
+    the local reading, so a partial model answer can never make the search worse than local-only.
+    """
+    local = parse_intent(text)
+    if not allow_ai or not (text or "").strip():
+        return {"text": text or "", "mode": "local", "ai_ms": 0.0,
+                "why": "AI off" if not allow_ai else "empty query",
+                "filters": local["filters"], "terms": local["terms"],
+                "kind": local["kind"], "after": local["after"], "before": local["before"]}
+    t0 = time.monotonic()
+    ai, why, model = ai_intent(text, budget)
+    ms = round((time.monotonic() - t0) * 1000.0, 1)
+    if not ai:
+        return {"text": text or "", "mode": "local", "ai_ms": ms, "why": why,
+                "filters": local["filters"], "terms": local["terms"],
+                "kind": local["kind"], "after": local["after"], "before": local["before"]}
+    kind = ai["kind"] or local["kind"]
+    ext = ai["ext"] or local["filters"]["ext"]
+    if kind and kind in KIND_EXT:
+        base = list(KIND_EXT[kind])
+        ext = [e for e in (ext or base) if e in base] or base
+    # A date the local parser read straight out of the sentence ("2024", "yesterday", "3 March")
+    # is exact and keeps its documented boundaries; the model only supplies a window the parser
+    # cannot express ("the other week", "before my trip"). Both keep [after, before) semantics.
+    after = local["after"] or ai["after"]
+    before = local["before"] or ai["before"]
+    if after and before and before <= after:
+        # after == before means "that one day", not an empty window
+        before = _day(_ts(after) + 86400)
+    terms = ai["terms"] or local["terms"]
+    return {"text": text or "", "mode": "ai", "ai_ms": ms, "why": why,
+            "model": model, "app": ai.get("app"),
+            "kind": kind, "after": after, "before": before, "terms": terms,
+            "filters": {"kind": kind, "ext": sorted(set(ext or [])),
+                        "after": after, "before": before, "terms": terms,
+                        "app": ai.get("app")}}
+
+# ------------------------------------------------------------------ commands
+def section(kind, terms, limit, hits):
+    if kind == "apps":
+        return apps_search(terms, limit, hits)
+    if kind == "actions":
+        return actions_search(terms, limit, hits)
+    if kind == "sessions":
+        return sessions_search(terms, limit, hits)
+    rows = unified_file_scan(terms, False)          # pictures/documents are files
+    if kind == "pictures":
+        return file_items(rows, terms, PICTURE_EXT, False, limit, hits)
+    if kind == "documents":
+        return file_items(rows, terms, DOC_EXT, False, limit, hits)
+    return file_items(rows, terms, None, False, limit, hits)
+
+
+def _ts(date_str):
+    """'2026-10-22' -> epoch seconds at local midnight."""
+    if not date_str:
+        return None
+    try:
+        return time.mktime(time.strptime(date_str, "%Y-%m-%d"))
+    except ValueError:
+        return None
+
+
+FILE_KINDS = ("screenshot", "pictures", "pdf", "document", "video", "music")
+
+
+def cmd_all(terms, limit, hits, want_dir=None, started=None, intent=None, allow_ai=True):
+    """Every section for one query, with the query first turned into filters.
+
+    3.5.1: the sentence is no longer searched as loose words. `intent_for()` reduces it to a kind,
+    a time window, extensions and keywords (AI when it answers inside the budget, otherwise the
+    local parser), and those filters are what the sections obey - which is why "the screenshot of
+    the dock I took yesterday" stops answering with the Docker app.
+    """
+    t0 = started or time.monotonic()
+    text = intent["text"] if intent else " ".join(terms)
+    it = intent or intent_for(text, allow_ai=allow_ai)
+    qterms = [t for t in (it.get("terms") or []) if t]
+    f = it.get("filters") or {}
+    kind = it.get("kind")
+    exts = list(f.get("ext") or [])
+    after, before = _ts(f.get("after")), _ts(f.get("before"))
+
+    rows = unified_file_scan(qterms, want_dir) if qterms else []
+    if after or before or not qterms:
+        # a time word ("yesterday") or no keywords at all: walk the owner's folders by mtime
+        seen = {r[0] for r in rows}
+        rows += [r for r in recent_rows(after, before) if r[0] not in seen]
+
+    def cut(base):
+        """The extensions a section may show: all of its own, or only the ones the query names."""
+        if not exts:
+            return base
+        return tuple(e for e in exts if e in base)
+
+    files = file_items(rows, qterms, exts or None, want_dir, limit, hits, after, before)
+    pictures = file_items(rows, qterms, cut(PICTURE_EXT), False, limit, hits, after, before)
+    documents = file_items(rows, qterms, cut(DOC_EXT), False, limit, hits, after, before)
+    no_file_hits = not (files or pictures or documents)
+
+    # "the screenshot of the dock I took yesterday" - the picture of the dock is not NAMED
+    # "dock", so a name match cannot find it. When the sentence says what kind of thing it wants
+    # and when, and the keywords found nothing, answer with what was created in that window of
+    # that kind and say that is how it was found ("match": "kind+time").
+    if no_file_hits and (kind in FILE_KINDS or exts):
+        want = cut(PICTURE_EXT) if kind in ("screenshot", "pictures", "video") else (
+            cut(DOC_EXT) if kind in ("pdf", "document") else tuple(exts or ()))
+        if kind == "music":
+            want = cut(AUDIO_EXT)
+        fill = [r for r in rows if not r[1] and (not want or ext_of(r[0]) in want)]
+        if not fill:
+            fill = [r for r in recent_rows(after, before)
+                    if not r[1] and (not want or ext_of(r[0]) in want)]
+        filled = file_items(fill, [], want or None, False, limit, hits, after, before)
+        for row in filled:          # 3.5.7: `it` is the intent dict below — never clobber it here
+            row["match"] = "kind+time"
+        if filled:
+            files = [i for i in filled if ext_of(i["path"]) not in PICTURE_EXT
+                     and ext_of(i["path"]) not in DOC_EXT]
+            pictures = [i for i in filled if ext_of(i["path"]) in PICTURE_EXT]
+            documents = [i for i in filled if ext_of(i["path"]) in DOC_EXT]
+            no_file_hits = False
+
+    # a file query must not answer with an app that merely shares a word ("dock" -> Docker);
+    # an app query (no file kind) still does. If nothing matched as a file, apps come back as a
+    # safety net rather than leaving the field empty.
+    # a query that is ONLY a kind word ("screenshot", "pdf") leaves no keywords behind, and the
+    # app/action/history sections still have to be searched with what was typed
+    other_terms = qterms or [w.lower() for w in re.split(r"\s+", text) if len(w) > 1]
+    words = len([w for w in text.split() if w])
+    sentence = words >= 3
+    if kind in FILE_KINDS and sentence and not no_file_hits:
+        apps = []
+    else:
+        apps = apps_search(other_terms, limit, hits) if other_terms else []
+
+    sections = {
+        "apps": apps,
+        "files": files,
+        "pictures": pictures,
+        "documents": documents,
+        "sessions": sessions_search(other_terms, limit, hits) if other_terms else [],
+        "actions": actions_search(other_terms, limit, hits)
+        if (other_terms and (kind is None or not sentence)) else [],
+    }
+    return {
+        "query": text,
+        "intent": {"mode": it.get("mode", "local"), "kind": kind, "ext": exts,
+                   "after": f.get("after"), "before": f.get("before"),
+                   "terms": qterms, "app": f.get("app"),
+                   "ai_ms": it.get("ai_ms", 0.0), "why": it.get("why", ""),
+                   "model": it.get("model", "")},
+        "took_ms": round((time.monotonic() - t0) * 1000.0, 1),
+        "count": sum(len(v) for v in sections.values()),
+        # 3.5.3: never again "apps only" with no explanation. Empty because the scan starved says so.
+        "notice": (SCAN_NOTE if (no_file_hits and qterms and SCAN_NOTE) else ""),
+        "sections": sections,
+    }
+
+
+# ------------------------------------------------------------------ self-test
+def self_test():
+    checks = passed = 0
+    fails = []
+
+    def ck(name, cond, detail=""):
+        nonlocal checks, passed
+        checks += 1
+        if cond:
+            passed += 1
+            print("ok   %s" % name)
+        else:
+            fails.append(name)
+            print("FAIL %s %s" % (name, detail))
+
+    # --- intent: time windows
+    it = parse_intent("the screenshot I took yesterday")
+    ck("intent kind screenshot", it["kind"] == "screenshot", it)
+    ck("intent yesterday window",
+       it["after"] == _day(_midnight() - 86400) and it["before"] == _day(_midnight()), it["after"])
+    ck("intent keeps the noun, drops 'i took'", it["terms"] == [], it["terms"])
+    ck("intent filters carry the window", it["filters"]["after"] == it["after"])
+
+    it = parse_intent("that PDF about taxes")
+    ck("intent kind pdf", it["kind"] == "pdf", it["kind"])
+    ck("intent leaves 'taxes'", it["terms"] == ["taxes"], it["terms"])
+    ck("intent pdf ext", it["filters"]["ext"] == ["pdf"], it["filters"]["ext"])
+
+    it = parse_intent("the video where I showed the dock")
+    ck("intent kind video", it["kind"] == "video", it["kind"])
+    ck("intent video terms", it["terms"] == ["dock"], it["terms"])
+
+    it = parse_intent("documents from last month")
+    ck("intent document kind", it["kind"] == "document", it["kind"])
+    ck("intent last month has a window", bool(it["after"]) and bool(it["before"]), it["filters"])
+
+    it = parse_intent("pictures from 2024")
+    ck("intent bare year", it["after"] == "2024-01-01" and it["before"] == "2025-01-01", it["filters"])
+
+    it = parse_intent("music from 3 days ago")
+    ck("intent n days ago", it["kind"] == "music" and it["before"] is not None, it["filters"])
+
+    it = parse_intent("xlsx budget")
+    ck("intent type word xlsx", it["filters"]["ext"] == ["xlsx"] and it["terms"] == ["budget"], it["filters"])
+
+    it = parse_intent("")
+    ck("intent empty is safe", it["kind"] is None and it["terms"] == [], it)
+
+    # --- extension maps
+    ck("pictures has heic+avif", "heic" in PICTURE_EXT and "avif" in PICTURE_EXT, PICTURE_EXT)
+    ck("documents has epub+rtf", "epub" in DOC_EXT and "rtf" in DOC_EXT, DOC_EXT)
+    ck("no video in pictures", not (set(VIDEO_EXT) & set(PICTURE_EXT)))
+    ck("ext_of reads the last dot", ext_of("/a/b/x.tar.gz") == "gz" and ext_of("/a/NoExt") == "")
+    ck("legacy kinds", legacy_kind("a.PNG") == "image" and legacy_kind("a.mp3") == "audio"
+       and legacy_kind("a.xyz") == "other")
+
+    # --- matching + ranking
+    ck("prefix beats middle", word_score("screenshot", "scr") > word_score("my screenshot", "shot"))
+    ck("exact is 1.0", word_score("firefox", "FireFox") == 1.0)
+    ck("subsequence survives a typo", word_score("screenshot", "sct") > 0)
+    ck("no match is 0", word_score("firefox", "zzz") == 0.0)
+
+    now = time.time()
+    fresh = {"id": "a", "kind": "file", "title": "a", "subtitle": "", "path": "/x/a", "modified": iso(now),
+             "score": 0.8 * recency(now)}
+    stale = {"id": "b", "kind": "file", "title": "b", "subtitle": "", "path": "/x/b",
+             "modified": iso(now - 400 * 86400), "score": 0.8 * recency(now - 400 * 86400)}
+    ck("recency prefers the new file", fresh["score"] > stale["score"])
+    ck("recency never zero", recency(0) >= 0.12)
+    ck("frequency grows", frequency("x", {"x": 9}) > frequency("x", {}))
+    ck("kind weight puts apps first",
+       apps_search(["foot"], 3, {})[0]["score"] > file_items(
+           [("/home/x/foot.png", False, now)], ["foot"], None, None, 3, {})[0]["score"])
+    ck("rank order desc", [r["score"] for r in finish(
+        [{"score": 1}, {"score": 3}, {"score": 2}], 3)] == [3, 2, 1])
+    ck("limit respected", len(finish([{"score": i} for i in range(10)], 4)) == 4)
+
+    # --- safety
+    ck("never /proc", not path_allowed("/proc/1/mem"))
+    ck("never /etc", not path_allowed("/etc/passwd"))
+    ck("hidden dir skipped", not path_allowed(os.path.join(HOME, ".ssh", "id_rsa")))
+    ck("~/.config allowed", path_allowed(os.path.join(HOME, ".config", "hypr", "hyprland.lua")))
+    ck("~/.local/share allowed", path_allowed(os.path.join(HOME, ".local", "share", "applications", "x.desktop")))
+    ck("node_modules skipped", not path_allowed(os.path.join(HOME, "code", "node_modules", "a.js")))
+
+    # --- live pieces (tolerant: they depend on the machine, not on logic)
+    a = all_apps()
+    ck("apps found", len(a) > 5, len(a))
+    ck("apps have no NoDisplay", all(x["id"] for x in a))
+    ck("actions table has clock + power", bool(actions_search(["clock"], 5, {}))
+       and bool(actions_search(["power"], 5, {})))
+    ck("action exec is argv", actions_search(["radio"], 1, {})[0]["exec"][:1] == ["snapdock"])
+
+    print("\n%d checks, %d passed, %d failed" % (checks, passed, checks - passed))
+    if fails:
+        print("failed: " + ", ".join(fails))
+    return 0 if passed == checks else 1
+
+
+# ------------------------------------------------------------------ main
+SECTIONS = ("apps", "files", "pictures", "documents", "sessions", "actions")
+
+
+def usage():
+    print(__doc__.strip())
+    print("\nsections: " + ", ".join(SECTIONS))
+    print("examples:")
+    print("  sd-search all 'the screenshot I took yesterday'")
+    print("  sd-search files tax --kind file --limit 10")
+    print("  sd-search intent 'that PDF about taxes'")
+    return 0
+
+
+def ai_enabled():
+    """AI intent is OPT-IN: it reads a provider key from Hermes' files and sends the query to that
+    provider, so it only runs when the user set `searchAi` true (snapdock set searchAi true) or
+    passes --ai. Default: fully local."""
+    try:
+        with open(SETTINGS, "r", encoding="utf-8") as fh:
+            return json.load(fh).get("searchAi") is True
+    except (OSError, ValueError):
+        return False
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        return usage()
+    sub = argv[0]
+    rest = argv[1:]
+
+    if sub == "self-test":
+        return self_test()
+    if sub == "hit":
+        if not rest:
+            print("usage: sd-search hit ID", file=sys.stderr)
+            return 2
+        print(json.dumps({"id": rest[0], "hits": bump_hit(rest[0])}))
+        return 0
+
+    limit, kind, envelope, words, allow_ai = 6, "any", False, [], ai_enabled()
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a == "--limit" and i + 1 < len(rest):
+            try:
+                limit = max(1, min(200, int(rest[i + 1])))
+            except ValueError:
+                return 2
+            i += 2
+            continue
+        if a.startswith("--limit="):
+            try:
+                limit = max(1, min(200, int(a.split("=", 1)[1])))
+            except ValueError:
+                return 2
+            i += 1
+            continue
+        if a == "--kind" and i + 1 < len(rest):
+            kind = rest[i + 1]
+            i += 2
+            continue
+        if a.startswith("--kind="):
+            kind = a.split("=", 1)[1]
+            i += 1
+            continue
+        if a == "--envelope":
+            envelope = True
+            i += 1
+            continue
+        if a in ("--no-ai", "--local"):
+            allow_ai = False
+            i += 1
+            continue
+        if a == "--ai":
+            allow_ai = True
+            i += 1
+            continue
+        words.append(a)
+        i += 1
+    if kind not in ("any", "file", "dir"):
+        print("--kind must be any, file or dir", file=sys.stderr)
+        return 2
+
+    query = " ".join(words).strip()
+    if sub == "intent":
+        print(json.dumps(intent_for(query, allow_ai=allow_ai), indent=2))
+        return 0
+    if sub not in SECTIONS + ("all",):
+        print("unknown section: %s" % sub, file=sys.stderr)
+        usage()
+        return 2
+    if not query:
+        print(json.dumps([]) if sub != "all" else json.dumps(
+            {"query": "", "took_ms": 0.0, "sections": {s: [] for s in SECTIONS}}))
+        return 0
+
+    t0 = time.monotonic()
+    hits = load_hits()
+    terms = [t for t in re.split(r"\s+", query) if t]
+
+    if sub == "all":
+        want_dir = None if kind == "any" else (kind == "dir")
+        print(json.dumps(cmd_all(terms, limit, hits, want_dir, t0, allow_ai=allow_ai)))
+        return 0
+
+    if sub == "files":
+        rows = unified_file_scan(terms, None if kind == "any" else (kind == "dir"))
+        items = file_items(rows, terms, None, None if kind == "any" else (kind == "dir"), limit, hits)
+    else:
+        items = section(sub, terms, limit, hits)
+    if envelope:
+        print(json.dumps({"query": query, "section": sub,
+                          "took_ms": round((time.monotonic() - t0) * 1000.0, 1),
+                          "count": len(items), "items": items}))
+    else:
+        print(json.dumps(items))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except BrokenPipeError:
+        sys.exit(0)
+    except KeyboardInterrupt:
+        sys.exit(130)

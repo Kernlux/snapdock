@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""sd-hw: can this computer run SnapDock's full look, and its optional voice search? Read-only, no network, no root.
+
+  sd-hw probe      one JSON object: cpu / ram / gpu facts + {lite_recommended, lite_reasons, voice_ok, voice_reasons}
+
+LITE is recommended when the screen is drawn in software (llvmpipe / softpipe / no GPU render node), the GPU is
+tiny (< 512 MB of dedicated video memory, when the driver tells us), or the computer has < 2 GB RAM / 1 CPU core.
+VOICE needs: AVX2 (whisper.cpp tiny.en is ~10x too slow for real-time without it, measured), >= 4 GB RAM, an audio input.
+Test overrides (env, tests only): SD_HW_FAKE='{"ram_mb":1024,"avx2":false,"software":true,"vram_mb":128,"inputs":0,"cores":1}'
+"""
+# --- SECURITY: test hooks are inert in an installed copy. The environment variables below exist only so the test-suite can point this tool at a fake
+# server, a fake tool or a temp folder. In the INSTALLED package (/usr/share/snapdock) they are removed before anything reads them, so nothing that can
+# set the dock's environment (a poisoned environment.d file, a user unit) can redirect a request, swap a tool for another program or change what runs.
+import os as _os
+if _os.path.realpath(__file__).startswith("/usr/share/snapdock/"):
+    for _k in [k for k in _os.environ if k.startswith(("SD_", "SNAPDOCK_ALARMS_", "SNAPDOCK_STORE", "SNAPDOCK_STATE", "SNAPDOCK_CATALOG")) or k in ("WHISPER_CLI", "GGML_BACKEND_PATH", "LANMOUSE_BIN", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "PYTHONHTTPSVERIFY")]:
+        del _os.environ[_k]
+
+import glob, json, os, re, shutil, subprocess, sys
+
+
+def cpu():
+    flags, model, cores = set(), "", os.cpu_count() or 1
+    try:
+        for l in open("/proc/cpuinfo"):
+            if l.startswith("flags") and not flags:
+                flags = set(l.split(":", 1)[1].split())
+            elif l.startswith("model name") and not model:
+                model = l.split(":", 1)[1].strip()
+    except OSError:
+        pass
+    return {"model": model, "cores": cores, "avx": "avx" in flags, "avx2": "avx2" in flags, "avx512": "avx512f" in flags}
+
+
+def ram_mb():
+    try:
+        return int(open("/proc/meminfo").readline().split()[1]) // 1024
+    except (OSError, ValueError):
+        return 0
+
+
+def gpu():
+    """Facts only from the kernel's own files (no GL calls from here). software = nothing can draw with a GPU."""
+    nodes = sorted(glob.glob("/dev/dri/renderD*"))
+    drivers, vram = [], None
+    for c in sorted(glob.glob("/sys/class/drm/card[0-9]*/device")):
+        try:
+            drivers.append(os.path.basename(os.readlink(c + "/driver")))
+        except OSError:
+            pass
+        try:   # amdgpu reports dedicated VRAM; i915/xe share system RAM (no dedicated figure)
+            v = int(open(c + "/mem_info_vram_total").read()) // (1024 * 1024)
+            vram = max(vram or 0, v)
+        except (OSError, ValueError):
+            pass
+    soft_env = os.environ.get("LIBGL_ALWAYS_SOFTWARE") == "1" or os.environ.get("QT_QUICK_BACKEND") == "software" \
+        or "llvmpipe" in os.environ.get("GALLIUM_DRIVER", "")
+    return {"render_nodes": len(nodes), "drivers": drivers, "vram_mb": vram, "software": (not nodes) or soft_env,
+            "software_why": ("forced by environment" if soft_env else "no GPU render node (/dev/dri/renderD*)" if not nodes else "")}
+
+
+def audio_inputs():
+    """Count capture devices without opening any of them."""
+    n = 0
+    try:
+        n = len([l for l in open("/proc/asound/pcm") if "capture" in l])
+    except OSError:
+        pass
+    return n
+
+
+def probe():
+    c, g, r = cpu(), gpu(), ram_mb()
+    inputs = audio_inputs()
+    f = {}
+    try:
+        f = json.loads(os.environ.get("SD_HW_FAKE", "") or "{}")
+    except ValueError:
+        pass
+    if "ram_mb" in f: r = f["ram_mb"]
+    if "avx2" in f: c["avx2"] = f["avx2"]
+    if "cores" in f: c["cores"] = f["cores"]
+    if "software" in f: g["software"] = f["software"]; g["software_why"] = "simulated"
+    if "vram_mb" in f: g["vram_mb"] = f["vram_mb"]
+    if "inputs" in f: inputs = f["inputs"]
+    lite = []
+    if g["software"]: lite.append("the screen is drawn in software (%s)" % (g["software_why"] or "no GPU"))
+    if g["vram_mb"] is not None and g["vram_mb"] < 512: lite.append("only %d MB of video memory" % g["vram_mb"])
+    if r and r < 2048: lite.append("only %d MB of RAM" % r)
+    if c["cores"] <= 1: lite.append("a single CPU core")
+    voice = []
+    if not c["avx2"]: voice.append("this CPU has no AVX2 (speech recognition would be slower than talking)")
+    if r < 4096: voice.append("less than 4 GB of RAM")
+    if inputs < 1: voice.append("no microphone found")
+    return {"cpu": c, "ram_mb": r, "gpu": g, "audio_inputs": inputs,
+            "lite_recommended": bool(lite), "lite_reasons": lite, "voice_ok": not voice, "voice_reasons": voice,
+            "whisper_cli": shutil.which("whisper-cli") or ""}
+
+
+def main(argv):
+    if len(argv) >= 2 and argv[1] == "probe":
+        print(json.dumps(probe()))
+        return 0
+    sys.stderr.write(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

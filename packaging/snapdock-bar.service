@@ -1,0 +1,19 @@
+[Unit]
+Description=SnapDock top bar
+After=graphical-session.target
+PartOf=graphical-session.target
+# if the bar keeps failing, systemd gives up after 4 tries in 2 minutes and the stock Omarchy bar stays on screen
+StartLimitIntervalSec=120
+StartLimitBurst=4
+
+[Service]
+ExecStart=/usr/bin/snapdock-bar run
+# whatever the reason the bar stops (crash, stuck, you turned it off, logout), the stock Omarchy bar comes back first
+ExecStopPost=/usr/bin/snapdock-bar restore
+Restart=on-failure
+RestartSec=3
+TasksMax=100
+MemoryMax=600M
+MemorySwapMax=0
+
+# No [Install]: the bar is started only when you switch "SnapDock top bar" on in Settings (the dock does that for you at login if it is on).

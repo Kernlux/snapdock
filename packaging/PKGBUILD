@@ -1,0 +1,30 @@
+# Maintainer: Omarchy Development Labs
+pkgname=snapdock
+pkgver=4.0.0
+pkgrel=53
+pkgdesc="SnapDock 4.0 - stable, event-driven Quickshell dock for Omarchy: snap layouts on every monitor, cards, search, Share mouse & keyboard"
+arch=(any)
+license=('LicenseRef-Snapdock')
+depends=(quickshell hyprland python)
+optdepends=('mpv: 1UP Radio playback' 'yt-dlp: 1UP Radio playback' 'grim: screenshots' 'slurp: screenshot area picker' 'wl-clipboard: copy buttons' 'imagemagick: wallpaper thumbnails' 'qt6-multimedia: Live TV' 'lan-mouse: Share mouse & keyboard card (install with: pacman -S lan-mouse)' 'ollama: optional local AI for the Help helper (nothing leaves your computer)' 'pacman-contrib: the update count badge on the Omarchy Store icon (read-only checkupdates)' 'whisper-cpp: optional voice search (off by default; needs AVX2 and 4 GB RAM; model is downloaded only when you press Download)')
+# no install= scriptlet and no hooks: package only copies files.
+source=()
+_src="${SNAPDOCK_SRC:?set SNAPDOCK_SRC to the snapdock-4.0 tree}"
+_tag="${SNAPDOCK_TAG:-}"   # label only (e.g. test): shown in the VERSION file, never part of the pacman version
+
+package() {
+  install -d "$pkgdir/usr/share/snapdock" "$pkgdir/usr/bin"
+  cp -r "$_src/shell" "$_src/bar" "$_src/widgets" "$_src/bin" "$_src/guide" "$_src/omarchy-plugins" "$pkgdir/usr/share/snapdock/"
+  # test harnesses are dev-only; never ship them
+  rm -f "$pkgdir/usr/share/snapdock/shell"/_test_*.qml
+  find "$pkgdir/usr/share/snapdock" -name __pycache__ -type d -prune -exec rm -rf {} +
+  echo "$pkgver-$pkgrel${_tag:+-$_tag}" > "$pkgdir/usr/share/snapdock/VERSION"
+  chmod 755 "$pkgdir/usr/share/snapdock/bin/"*
+  ln -s /usr/share/snapdock/bin/snapdock "$pkgdir/usr/bin/snapdock"
+  ln -s /usr/share/snapdock/bin/snapdock-bar "$pkgdir/usr/bin/snapdock-bar"
+  ln -s /usr/share/snapdock/bin/snapdock-widgets "$pkgdir/usr/bin/snapdock-widgets"
+  install -Dm644 "$_src/packaging/snapdock.service" "$pkgdir/usr/lib/systemd/user/snapdock.service"
+  install -Dm644 "$_src/packaging/snapdock-bar.service" "$pkgdir/usr/lib/systemd/user/snapdock-bar.service"
+  install -Dm644 "$_src/packaging/snapdock-widgets.service" "$pkgdir/usr/lib/systemd/user/snapdock-widgets.service"
+  install -Dm644 "$_src/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
