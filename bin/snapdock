@@ -105,6 +105,8 @@ case "${1:-}" in
     if [ -f "$LOG" ] && [ "$(stat -c %s "$LOG" 2>/dev/null || echo 0)" -gt 2097152 ]; then mv -f "$LOG" "$LOG.1" 2>/dev/null; fi
     desktop_migrate   # repair 3.x launcher leftovers once, before the UI loads
     export SNAPDOCK_BIN="$LIB/bin/sd-settings"
+    # the one-time "New dock looks" card is for the real desktop only: a dock started from a test tree (SNAPDOCK_LIB) never shows it
+    if [ -z "${SNAPDOCK_LIB:-}" ] && [ -z "${SNAPDOCK_NO_NOTICE:-}" ]; then export SNAPDOCK_NOTICE=1; fi
     # -o closes the lock descriptor before quickshell execs, so nothing the dock
     # starts (an app opened from the dock) inherits the lock. Without it a launched
     # app keeps "already running" true long after the dock is gone, and the dock
@@ -189,10 +191,119 @@ case "${1:-}" in
         echo "If it is still on your bar: omarchy bar remove kernlux.snapdock-windows" ;;
       *) die "usage: snapdock omarchy-widgets install|remove" ;;
     esac ;;
+  omarchy-bar)   # ONE bar with ALL your plugins: SnapDock Bar = a full Omarchy bar plugin (kind "bar", id kernlux.snapdock-bar) made from YOUR Omarchy's own bar files.
+    # Why a copy of Omarchy's own bar and not a separate SnapDock bar: Omarchy bar plugins (Omarchy Store, voxtype, tray, ...) only run inside Omarchy's own shell
+    # (they import qs.Commons / qs.Ui), so a bar outside it cannot host them. A "bar" plugin runs INSIDE that shell: Omarchy's plugin host hands it the same
+    # layout from shell.json and the same widget registry, so every enabled plugin loads exactly as on the stock bar, and Omarchy itself falls back to its own
+    # bar if the plugin cannot load (never none, never two). The copy is generated from the Omarchy installed on THIS computer, so it matches that version.
+    # User-level only: Omarchy's own commands, nothing written outside ~/.config/omarchy/plugins and shell.json (backed up first), no Hyprland file, no hook.
+    CFG="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy"; SJ="$CFG/shell.json"; PL="$CFG/plugins"; BARID=kernlux.snapdock-bar
+    OMP="${OMARCHY_PATH:-/usr/share/omarchy}"
+    active_bar(){ python3 -c 'import json,sys
+try: print((json.load(open(sys.argv[1])).get("bar") or {}).get("id") or "omarchy.bar")
+except Exception: print("omarchy.bar")' "$SJ" 2>/dev/null; }
+    omarchy_ver(){ head -c 40 "$OMP/version" 2>/dev/null | tr -d '[:space:]'; }
+    make_copy(){   # $1 = destination folder (created fresh): Omarchy's bar files + a manifest of our own
+      local src="$OMP/shell/plugins/bar" dst="$1"
+      [ -f "$src/Bar.qml" ] && [ -f "$src/manifest.json" ] || die "this Omarchy has no bar to copy at $src"
+      rm -rf "$dst"; mkdir -p "$dst" || die "cannot create $dst"
+      ( cd "$src" && find . -type f \( -name '*.qml' -o -name '*.js' -o -name '*.json' -o -name '*.md' -o -name '*.svg' -o -name '*.png' \) -print0 ) | while IFS= read -r -d '' f; do
+        mkdir -p "$dst/$(dirname "$f")"; cp -- "$src/$f" "$dst/$f"; done
+      python3 - "$src/manifest.json" "$dst/manifest.json" "$BARID" "$(omarchy_ver)" <<'PYEOF2'
+import json, sys
+m = json.load(open(sys.argv[1]))
+m.update({"id": sys.argv[3], "name": "SnapDock Bar", "version": "1.0.0", "author": "Kernlux Development Labs", "license": "MIT",
+          "description": "Your Omarchy bar, as a SnapDock bar: every enabled bar plugin loads as on the stock bar. Made from Omarchy " + (sys.argv[4] or "?") + "'s own bar files. Back to the stock bar any time: omarchy bar reset.",
+          "kinds": ["bar"], "entryPoints": {"bar": "Bar.qml"}, "omarchy": {"clonedFrom": "omarchy.bar", "snapdockCopiedFromOmarchy": sys.argv[4]}})
+m.pop("barWidget", None)
+json.dump(m, open(sys.argv[2], "w"), indent=2)
+PYEOF2
+      [ -f "$dst/Bar.qml" ] || die "the copy of the bar failed"
+      # the SnapDock look (Settings > Top bar > Look: A / B / C): one exact-text change of the bar's background in the COPY; if Omarchy changed its bar the stock look is kept
+      lk=$(python3 "$LIB/bin/sd-settings" get 2>/dev/null | python3 -c 'import json,sys
+try: v=json.load(sys.stdin).get("barLook")
+except Exception: v="a"
+print(v if v in ("a","b","c") else "a")')
+      python3 "$LIB/bin/sd-barlook" "$dst/Bar.qml" "$lk" >/dev/null 2>&1 || echo "note: the SnapDock look could not be applied to this Omarchy's bar (stock look kept)" >&2
+      [ -z "$(find "$dst" -type l 2>/dev/null)" ] || die "refusing a copy that contains links"
+      touch "$dst/.installed-by-snapdock"
+    }
+    case "${2:-}" in
+      copy)   [ -n "${3:-}" ] || die "usage: snapdock omarchy-bar copy DEST"; make_copy "$3"; echo "copied Omarchy's bar into $3" ;;
+      install)
+        command -v omarchy >/dev/null 2>&1 || die "Omarchy's own tools (the omarchy command) are not on this computer"
+        [ -f "$SJ" ] || die "no $SJ: start the Omarchy shell once first"
+        [ -f "$SJ.bak-before-snapdock-bar" ] || cp -p "$SJ" "$SJ.bak-before-snapdock-bar"
+        was_ours=no; [ "$(active_bar)" = "$BARID" ] && was_ours=yes
+        mkdir -p "$PL"; chmod 700 "$PL" 2>/dev/null || true
+        [ -e "$PL/$BARID" ] && [ ! -f "$PL/$BARID/.installed-by-snapdock" ] && die "a folder named $BARID is already there and is not SnapDock's: not touched"
+        make_copy "$PL/$BARID.new" && { rm -rf "$PL/$BARID"; mv "$PL/$BARID.new" "$PL/$BARID"; }
+        "$LIB/bin/snapdock" omarchy-widgets install >/dev/null 2>&1
+        command -v omarchy-shell >/dev/null 2>&1 && timeout 5 omarchy-shell shell rescanPlugins >/dev/null 2>&1
+        ok=no; for _ in $(seq 1 25); do omarchy bar use "$BARID" >/dev/null 2>&1 && { ok=yes; break; }; sleep 0.4; done
+        [ "$ok" = yes ] || die "Omarchy would not switch to $BARID (nothing else was changed; the stock bar is still active)"
+        # a bar that is already loaded keeps running its OLD code: a new look or a refresh after an Omarchy update needs Omarchy's own restart of its shell (a second's flicker)
+        if [ "$was_ours" = yes ] && command -v omarchy-restart-shell >/dev/null 2>&1 && [ -z "${SNAPDOCK_NO_RESTART:-}" ]; then timeout 60 omarchy-restart-shell >/dev/null 2>&1; sleep 4; fi
+        put=no   # Omarchy needs a moment to notice the new widget: ask it to look again, then try a few times
+        if [ -d "$PL/kernlux.snapdock-windows" ]; then
+          for _ in $(seq 1 25); do omarchy bar put kernlux.snapdock-windows --section right --before omarchy.tray >/dev/null 2>&1 && { put=yes; break; }; sleep 0.4; done
+        fi
+        # never two bars: SnapDock's own separate bar is switched off and the stock-bar flag (if SnapDock set it) is given back
+        python3 "$LIB/bin/sd-settings" set bar true >/dev/null 2>&1; python3 "$LIB/bin/sd-settings" set hideStockBar false >/dev/null 2>&1
+        "$LIB/bin/snapdock-bar" restore >/dev/null 2>&1
+        echo "Your bar is now SnapDock Bar ($BARID): it hosts every plugin you use, exactly as before. The old separate SnapDock bar program stays off (one bar only)."
+        if [ "$put" = yes ]; then echo "SnapDock's minimize / maximize / snap buttons are on it."; else echo "The SnapDock buttons could not be put on it yet: run  omarchy bar put kernlux.snapdock-windows --section right"; fi
+        echo "Back to Omarchy's built-in bar any time:  snapdock omarchy-bar remove" ;;
+      look)     # snapdock omarchy-bar look a|b|c : choose the look of SnapDock Bar and apply it now
+        case "${3:-}" in a|b|c) ;; *) die "usage: snapdock omarchy-bar look a|b|c" ;; esac
+        python3 "$LIB/bin/sd-settings" set barLook "$3" >/dev/null 2>&1 || die "could not save the look"
+        exec "$LIB/bin/snapdock" omarchy-bar install ;;
+      ensure)   # what the Settings switch "Use the SnapDock top bar" runs when it is turned ON: install only if SnapDock Bar is not already the bar
+        [ "$(active_bar)" = "$BARID" ] && { echo "SnapDock Bar is already your bar."; exit 0; }
+        exec "$LIB/bin/snapdock" omarchy-bar install ;;
+      ensure-off)   # turned OFF: back to Omarchy's own bar, but only if the bar in use is SnapDock's (never touches another bar you chose)
+        [ "$(active_bar)" = "$BARID" ] || { echo "SnapDock Bar is not your bar: nothing to do."; exit 0; }
+        exec "$LIB/bin/snapdock" omarchy-bar remove ;;
+      remove)
+        command -v omarchy >/dev/null 2>&1 || die "Omarchy's own tools (the omarchy command) are not on this computer"
+        omarchy bar reset >/dev/null || die "Omarchy would not switch back"
+        python3 "$LIB/bin/sd-settings" set bar false >/dev/null 2>&1
+        echo "Back on Omarchy's built-in bar. The SnapDock Bar plugin and the SnapDock widget stay installed; nothing was deleted." ;;
+      status)
+        a=$(active_bar); sb=off; [ "$(python3 "$LIB/bin/sd-settings" get 2>/dev/null | python3 -c 'import json,sys
+try: print("true" if json.load(sys.stdin).get("bar") is True else "false")
+except Exception: print("false")')" = true ] && sb=on
+        fl=no; [ -f "${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/toggles/bar-off" ] && fl=yes
+        echo "Omarchy bar: $a | Settings switch (SnapDock top bar): $sb | Omarchy bar hidden by a flag: $fl"
+        if [ "$a" != "$BARID" ] && [ "$sb" = on ]; then echo "WARNING: the Settings switch is on but the bar in use is $a, not SnapDock Bar: press 'Use SnapDock Bar'"; fi
+        if [ "$fl" = yes ] && [ "$sb" = off ]; then echo "WARNING: no bar (the Omarchy bar is hidden and SnapDock's bar is off): run  omarchy toggle bar off"; fi
+        if [ "$a" = "$BARID" ]; then
+          was=$(python3 -c 'import json,sys
+try: print((json.load(open(sys.argv[1])).get("omarchy") or {}).get("snapdockCopiedFromOmarchy") or "")
+except Exception: print("")' "$PL/$BARID/manifest.json" 2>/dev/null); now=$(omarchy_ver)
+          [ "$was" = "$now" ] || echo "Omarchy was updated ($was -> $now): refresh SnapDock Bar with  snapdock omarchy-bar install  (your layout and plugins stay)"
+        fi ;;
+      *) die "usage: snapdock omarchy-bar install|remove|ensure|ensure-off|look a|b|c|status|copy DEST" ;;
+    esac ;;
+  omarchy-dock)   # hide / show Omarchy's own app dock with Omarchy's OWN setting (`omarchy dock visibility off`); nothing of Omarchy's is edited by SnapDock
+    PREV="${XDG_STATE_HOME:-$HOME/.local/state}/snapdock/omarchy-dock-was"     # present = SnapDock turned the dock off; holds the value to give back
+    case "${2:-}" in
+      hide)
+        command -v omarchy >/dev/null 2>&1 || exit 0
+        now=$(omarchy dock visibility 2>/dev/null)
+        case "$now" in always|first-app|hidden) mkdir -p "$(dirname "$PREV")"; printf '%s\n' "$now" >"$PREV"; omarchy dock visibility off >/dev/null 2>&1 && echo "Omarchy dock hidden (was: $now)" ;; off) echo "Omarchy dock is already off" ;; esac ;;
+      show)
+        [ -f "$PREV" ] || exit 0
+        was=$(head -c 20 "$PREV" 2>/dev/null | tr -d '[:space:]')
+        case "$was" in always|first-app|hidden) command -v omarchy >/dev/null 2>&1 && omarchy dock visibility "$was" >/dev/null 2>&1 && echo "Omarchy dock back ($was)" ;; esac
+        rm -f "$PREV" ;;
+      status) if [ -f "$PREV" ]; then echo "hidden by SnapDock (was $(head -c 20 "$PREV" | tr -d '[:space:]'))"; else echo "not hidden by SnapDock (Omarchy says: $(omarchy dock visibility 2>/dev/null))"; fi ;;
+      *) die "usage: snapdock omarchy-dock hide|show|status" ;;
+    esac ;;
   find)     # CLI search without the dock: sd-search all (local unless searchAi is on)
     shift; exec "$LIB/bin/sd-search" all "$@" ;;
   version) cat "$LIB/VERSION" ;;
   migrate)  # repair legacy snapdock-web-*.desktop launchers (runs automatically at dock start)
     desktop_migrate; echo "migrate: done (details in $LOG)" ;;
-  *) echo "usage: snapdock run|start|stop|status|enable|disable|search Q|results|win ACTION|omarchy-widgets install|remove|find Q|pin ID|unpin ID|migrate|uninstall|version" >&2; exit 64 ;;
+  *) echo "usage: snapdock run|start|stop|status|enable|disable|search Q|results|win ACTION|omarchy-widgets install|remove|omarchy-bar install|remove|status|omarchy-dock hide|show|status|find Q|pin ID|unpin ID|migrate|uninstall|version" >&2; exit 64 ;;
 esac

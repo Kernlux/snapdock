@@ -1,7 +1,7 @@
 # Maintainer: Omarchy Development Labs
 pkgname=snapdock
 pkgver=4.0.0
-pkgrel=53
+pkgrel=63
 pkgdesc="SnapDock 4.0 - stable, event-driven Quickshell dock for Omarchy: snap layouts on every monitor, cards, search, Share mouse & keyboard"
 arch=(any)
 license=('LicenseRef-Snapdock')
@@ -14,7 +14,7 @@ _tag="${SNAPDOCK_TAG:-}"   # label only (e.g. test): shown in the VERSION file, 
 
 package() {
   install -d "$pkgdir/usr/share/snapdock" "$pkgdir/usr/bin"
-  cp -r "$_src/shell" "$_src/bar" "$_src/widgets" "$_src/bin" "$_src/guide" "$_src/omarchy-plugins" "$pkgdir/usr/share/snapdock/"
+  cp -r "$_src/shell" "$_src/bar" "$_src/widgets" "$_src/bin" "$_src/guide" "$_src/i18n" "$_src/omarchy-plugins" "$pkgdir/usr/share/snapdock/"
   # test harnesses are dev-only; never ship them
   rm -f "$pkgdir/usr/share/snapdock/shell"/_test_*.qml
   find "$pkgdir/usr/share/snapdock" -name __pycache__ -type d -prune -exec rm -rf {} +

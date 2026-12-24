@@ -38,6 +38,11 @@ bar_layer_up(){   # is our bar really on screen? (needs the compositor link; wit
 case "${1:-}" in
   run)
     command -v quickshell >/dev/null 2>&1 || { say "quickshell is not installed"; exit 1; }
+    # never two bars: when your Omarchy bar is your OWN copy (snapdock omarchy-bar install), Omarchy draws the one bar and SnapDock draws none
+    own=$(python3 -c 'import json,sys
+try: print((json.load(open(sys.argv[1])).get("bar") or {}).get("id") or "")
+except Exception: print("")' "${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/shell.json" 2>/dev/null)
+    if [ -n "$own" ] && [ "$own" != "omarchy.bar" ]; then say "your Omarchy bar is $own (a bar plugin that hosts all your plugins): SnapDock's separate bar is not started, so there are never two bars"; exit 0; fi
     # a second copy would draw a second bar on top of the first
     pgrep -f "quickshell.*-p $BAR_DIR" >/dev/null && { say "already running"; exit 0; }
     trap 'show_stock' EXIT

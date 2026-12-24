@@ -8,6 +8,8 @@ StartLimitBurst=3
 
 [Service]
 ExecStart=/usr/bin/snapdock run
+# if "Hide the Omarchy dock" was on, Omarchy's own dock comes back whenever the dock stops (a fixed command; it only undoes what SnapDock itself turned off)
+ExecStopPost=/usr/bin/snapdock omarchy-dock show
 # restart only after a real crash. A second copy refusing to start ("already running") exits 0 and is NOT restarted.
 Restart=on-failure
 # hard ceilings: whatever the dock (or anything it starts) does, it cannot take the desktop down.

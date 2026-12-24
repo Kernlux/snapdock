@@ -16,6 +16,7 @@ SnapDock's settings (the cards do that through sd-settings).
   sd-widgets screensaver stop         stop whatever is showing
   sd-widgets screensaver next         stop, then show the next ticked one (order = screensaver.enabled)
   sd-widgets screensaver status       what is running now
+  sd-widgets screensaver palette <id> choose the Store screensaver's colours (writes only its own `palette` key)
   sd-widgets screensaver apply        push screensaver.idle to the Omarchy Store screensaver's own wait setting
   sd-widgets pick-file [--title T] [--ext "png jpg"]   file chooser (portal / zenity / yad); prints {"path":..}
 Settings it READS: screensaver.enabled / screensaver.idle (from ~/.config/snapdock/settings.json).
@@ -250,10 +251,57 @@ def wall_add(f=None):
 
 
 # ------------------------------------------------------------------ screensavers
+def store_palettes():
+    """(id, name, background, first ribbon colour) for every palette the Store screensaver ships; read from its own Palettes.js as DATA (never run)."""
+    try:
+        with open(os.path.join(STORE_PLUGIN, "Palettes.js")) as f: txt = f.read(40000)
+    except OSError:
+        return []
+    res = []
+    for m in re.finditer(r'\{\s*id:\s*"([a-z0-9-]{1,24})",\s*name:\s*"([^"\n]{1,40})",\s*bg:\s*\["(#[0-9a-fA-F]{6})"[^\]]*\],\s*c:\s*\["(#[0-9a-fA-F]{6})"', txt):
+        res.append((m.group(1), m.group(2), m.group(3), m.group(4)))
+        if len(res) >= 40: break
+    return res
+
+
+def store_palette():
+    try:
+        with open(STORE_CFG) as f: v = json.load(f).get("palette")
+        return v if isinstance(v, str) and re.fullmatch(r"[a-z0-9-]{1,24}", v) else "aurora"
+    except (OSError, ValueError, AttributeError):
+        return "aurora"
+
+
+def saver_palette(pid):
+    """Choose the Store screensaver's colours: writes ONLY its own `palette` key (atomically), after the id matched a palette the plugin ships."""
+    if not os.path.isdir(STORE_PLUGIN): raise Fail("the Omarchy Store screensaver is not installed")
+    if pid not in [x[0] for x in store_palettes()]: raise Fail("that palette is not one the Store screensaver ships")
+    try:
+        with open(STORE_CFG) as f: cfg = json.load(f)
+        if not isinstance(cfg, dict): cfg = {}
+    except (OSError, ValueError):
+        cfg = {}
+    cfg["palette"] = pid
+    os.makedirs(os.path.dirname(STORE_CFG), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(STORE_CFG))
+    with os.fdopen(fd, "w") as f: json.dump(cfg, f, indent=2)
+    os.replace(tmp, STORE_CFG)
+    out({"ok": True, "palette": pid})
+
+
+def saver_palette_quiet(pid):
+    import io, contextlib
+    with contextlib.redirect_stdout(io.StringIO()): saver_palette(pid)
+
+
 def saver_list():
     items = []
     if os.path.isdir(STORE_PLUGIN):
-        items.append({"id": "store", "name": "Omarchy Store Screensaver", "hint": "Glowing ribbons in your colours", "kind": "plugin"})
+        pv = os.path.join(STORE_PLUGIN, "assets", "preview.png")
+        items.append({"id": "store", "name": "Omarchy Store Screensaver", "hint": "Glowing ribbons in your colours", "kind": "plugin", "preview": pv if os.path.isfile(pv) else ""})
+        cur = store_palette()
+        for pid, pname, c1, c2 in store_palettes():
+            items.append({"id": "palette:" + pid, "name": "Ribbons: " + pname, "hint": "Store screensaver colours", "kind": "palette", "c1": c1, "c2": c2, "current": pid == cur})
     if have("omarchy-launch-screensaver"):
         hint = "Omarchy's text animation"
         try:
@@ -309,6 +357,8 @@ def saver_stop(quiet_json=True):
 
 
 def saver_preview(sid, emit=True):
+    if sid.startswith("palette:"):
+        saver_palette_quiet(sid[8:]); sid = "store"
     if sid == "store":
         r = shell_call("omarchy-store-screensaver", "test")
         if r.returncode != 0:
@@ -436,7 +486,10 @@ def main(a):
         elif sub == "next": saver_next()
         elif sub == "status": saver_status()
         elif sub == "apply": saver_apply()
-        else: raise Fail("screensaver list|preview <id>|stop|next|status|apply")
+        elif sub == "palette":
+            if not arg: raise Fail("screensaver palette <id>")
+            saver_palette(arg)
+        else: raise Fail("screensaver list|preview <id>|stop|next|status|apply|palette <id>")
     elif c == "pick-file":
         title, ext, i = "Choose a file", "", 0
         while i < len(rest):

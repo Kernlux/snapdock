@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""sd-themes: backend of SnapDock's Themes card (stdlib only). Every theme installed on this computer, and nothing else.
+
+  sd-themes list              JSON {ok, current, themes:[{id, name, preview, count, source, current, bg, accent}]}
+                              (user themes in ~/.config/omarchy/themes first, then Omarchy's own; same list `omarchy theme list` gives)
+  sd-themes set ID            put that theme on the desktop with Omarchy's OWN command (omarchy-theme-set), nothing else
+  sd-themes pics ID           JSON {ok, id, pics:[{path, name, current}]}: the pictures inside one theme
+  sd-themes pick ID FILE      make FILE (one of that theme's own pictures) the one the theme starts with: switches to the theme first when it is not
+                              the one in use, then omarchy-theme-bg-set FILE
+
+SAFETY: it only READS theme folders, never writes or deletes anything, and never runs text from a theme. The two things it runs are Omarchy's own
+`omarchy-theme-set <id>` and `omarchy-theme-bg-set <file>`, as argument lists (no shell), after the id has matched a theme folder it found itself and
+the file has been resolved to a picture that really sits inside that theme's own `backgrounds` folder. Output is data for the card to show.
+"""
+# --- SECURITY: test hooks are inert in an installed copy (they are removed before anything reads them).
+import os as _os
+if _os.path.realpath(__file__).startswith("/usr/share/snapdock/"):
+    for _k in [k for k in _os.environ if k.startswith(("SD_", "SNAPDOCK_STATE"))]:
+        del _os.environ[_k]
+
+import json, os, re, subprocess, sys
+
+HOME = os.path.expanduser("~")
+USER_DIR = os.environ.get("SD_THEMES_USER") or os.path.join(HOME, ".config/omarchy/themes")
+SYS_DIR = os.environ.get("SD_THEMES_SYS") or os.path.join(os.environ.get("OMARCHY_PATH") or "/usr/share/omarchy", "themes")
+STATE = os.environ.get("SD_THEMES_STATE") or os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state"), "omarchy/current")
+SET_CMD = os.environ.get("SD_THEMES_SET_CMD") or "omarchy-theme-set"
+BG_CMD = os.environ.get("SD_THEMES_BG_CMD") or "omarchy-theme-bg-set"
+LIST_CMD = os.environ.get("SD_THEMES_LIST_CMD") or "omarchy-theme-list"
+ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+IMG_EXT = (".png", ".jpg", ".jpeg", ".webp", ".avif", ".bmp")
+COLOR_RE = re.compile(r'^\s*([a-z_0-9]+)\s*=\s*"(#[0-9a-fA-F]{6})')
+MAX_PICS = 300
+
+
+def say(o, code=0):
+    print(json.dumps(o)); return code
+
+
+def fail(msg, code=2):
+    return say({"ok": False, "error": msg}, code)
+
+
+def pretty(folder):
+    # the same rule Omarchy uses to show a folder name: tokyo-night -> Tokyo Night
+    return re.sub(r"(^|-)([a-z])", lambda m: m.group(1) + m.group(2).upper(), folder).replace("-", " ")
+
+
+def images(d, limit=MAX_PICS):
+    try: names = sorted(os.listdir(d))
+    except OSError: return []
+    out = []
+    for n in names:
+        p = os.path.join(d, n)
+        if n.lower().endswith(IMG_EXT) and os.path.isfile(p): out.append(p)
+        if len(out) >= limit: break
+    return out
+
+
+def folders():
+    """theme folder name -> (directory, source). User themes win over Omarchy's own with the same name."""
+    found = {}
+    for src, base in (("system", SYS_DIR), ("yours", USER_DIR)):
+        try: names = sorted(os.listdir(base))
+        except OSError: continue
+        for n in names:
+            p = os.path.join(base, n)
+            if ID_RE.fullmatch(n) and os.path.isdir(p): found[n] = (p, src)
+    # Omarchy's own list also drops themes made for other hardware: when its command answers, keep only what it names
+    try:
+        r = subprocess.run([LIST_CMD, "--folders"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+        if r.returncode == 0:
+            names = {l.strip() for l in r.stdout.splitlines() if ID_RE.fullmatch(l.strip())}
+            if names: found = {k: v for k, v in found.items() if k in names}
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return found
+
+
+def current_id():
+    try:
+        with open(os.path.join(STATE, "theme.name")) as f:
+            v = f.read(80).strip()
+        return v if ID_RE.fullmatch(v) else ""
+    except OSError:
+        return ""
+
+
+def current_bg():
+    try: return os.path.realpath(os.path.join(STATE, "background"))
+    except OSError: return ""
+
+
+def colours(d):
+    out = {}
+    try:
+        with open(os.path.join(d, "colors.toml")) as f:
+            for line in f.read(16384).splitlines():
+                m = COLOR_RE.match(line)
+                if m: out[m.group(1)] = m.group(2)
+    except OSError:
+        pass
+    return out.get("background", ""), out.get("accent", "")
+
+
+def cmd_list():
+    cur = current_id()
+    res = []
+    for fid, (d, src) in sorted(folders().items(), key=lambda kv: kv[0]):
+        pics = images(os.path.join(d, "backgrounds"), 40)
+        prev = ""
+        for n in ("preview.png", "preview.jpg", "preview.jpeg", "preview.webp"):
+            if os.path.isfile(os.path.join(d, n)): prev = os.path.join(d, n); break
+        if not prev and pics: prev = pics[0]
+        bg, ac = colours(d)
+        res.append({"id": fid, "name": pretty(fid), "preview": prev, "count": len(pics), "source": src, "current": fid.lower() == cur.lower(), "bg": bg, "accent": ac})
+    return say({"ok": True, "current": cur, "themes": res})
+
+
+def known(tid):
+    f = folders()
+    if not isinstance(tid, str) or not ID_RE.fullmatch(tid) or tid not in f: return None
+    return f[tid]
+
+
+def do_set(tid):
+    """run Omarchy's own theme command for a theme folder this tool found itself; returns an error text or None"""
+    if not known(tid): return "no theme called %r on this computer" % str(tid)[:40]
+    try: r = subprocess.run([SET_CMD, tid], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180)
+    except (OSError, subprocess.SubprocessError) as e: return "could not run %s: %s" % (SET_CMD, e)
+    if r.returncode != 0: return "Omarchy did not apply it: %s" % ((r.stderr or r.stdout).strip()[:160] or "exit %d" % r.returncode)
+    return None
+
+
+def cmd_set(a):
+    if len(a) != 1: return fail("usage: set ID", 64)
+    err = do_set(a[0])
+    return fail(err) if err else say({"ok": True, "applied": a[0]})
+
+
+def cmd_pics(a):
+    if len(a) != 1: return fail("usage: pics ID", 64)
+    k = known(a[0])
+    if not k: return fail("no theme called %r" % a[0][:40])
+    cur = current_bg()
+    return say({"ok": True, "id": a[0], "pics": [{"path": p, "name": os.path.splitext(os.path.basename(p))[0], "current": os.path.realpath(p) == cur} for p in images(os.path.join(k[0], "backgrounds"))]})
+
+
+def cmd_pick(a):
+    if len(a) != 2: return fail("usage: pick ID FILE", 64)
+    k = known(a[0])
+    if not k: return fail("no theme called %r" % a[0][:40])
+    root = os.path.realpath(os.path.join(k[0], "backgrounds"))
+    f = os.path.realpath(a[1])
+    if os.path.dirname(f) != root or not f.lower().endswith(IMG_EXT) or not os.path.isfile(f):
+        return fail("that picture is not one of the theme's own pictures")
+    if a[0].lower() != current_id().lower():
+        err = do_set(a[0])
+        if err: return fail(err)
+    try: r = subprocess.run([BG_CMD, f], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as e: return fail("could not run %s: %s" % (BG_CMD, e))
+    if r.returncode != 0: return fail("Omarchy did not take the picture: %s" % ((r.stderr or r.stdout).strip()[:160] or "exit %d" % r.returncode))
+    return say({"ok": True, "theme": a[0], "picture": os.path.basename(f)})
+
+
+def main(a):
+    if not a: print(__doc__, file=sys.stderr); return 64
+    if a[0] == "list": return cmd_list()
+    if a[0] == "set": return cmd_set(a[1:])
+    if a[0] == "pics": return cmd_pics(a[1:])
+    if a[0] == "pick": return cmd_pick(a[1:])
+    print(__doc__, file=sys.stderr); return 64
+
+
+if __name__ == "__main__":
+    try: sys.exit(main(sys.argv[1:]))
+    except subprocess.TimeoutExpired: sys.exit(fail("Omarchy did not answer in time"))

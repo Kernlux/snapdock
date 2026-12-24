@@ -6,6 +6,8 @@ summary: Put windows into halves, thirds, quarters or your own layout, then fill
 
 # Snapping windows
 
+**Every window has a slim handle** (a small bar with three dots) in the middle of its top edge. Point at it for minimize, maximize / restore, layouts and close; drag it to move the window and snap at the edges and corners (let go to snap); double-click it to maximize / restore; right-click for the window menu. Keys: Ctrl+Alt+1, 2, 3 = thirds, 4 / 5 = left / right half, 6 = top half, B = bottom half, 7 / 8 / 9 / 0 = corners, M = maximize / restore, N = minimize. A key that is already bound is never taken over. Snapped and maximized windows fill the area between the top bar and the dock.
+
 Snapping resizes a window to fit part of the screen. Snapped windows stay clear of the dock and can still be moved.
 
 ## Pick a layout (Snap layouts)
@@ -34,3 +36,8 @@ Click the **Custom layouts** icon (fifth on the left group). Pick 1 to 4 columns
 
 ## Not built
 SnapDock itself adds no keyboard shortcuts for snapping, and has no "arrange all windows" command.
+
+## Send a window to another workspace
+
+- **Keys:** Super+Shift+N is Omarchy's own and keeps working. **Ctrl+Super+Shift+N** does the same (N = 1 to 9, 0 = workspace 10) and is set up by SnapDock at run time, with no change to any Hyprland file. Each screen has its own workspaces 1 to 10; the key acts on the screen the window is on. It follows the window by default; `snapdock`'s setting `sendFollow` = false keeps you where you are.
+- **Drag:** while you drag a window (by its handle, with Super+drag, or by an app's own title bar) a strip of numbers 1 to 10 shows in the middle of every screen. Let go over a number and the window moves to that workspace of that screen. Hold Shift while letting go to go there with it.

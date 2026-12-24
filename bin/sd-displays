@@ -5,8 +5,11 @@
   sd-displays apply NAME k=v [k=v ...]   k = mode (WxH@HZ) | pos (XxY) | scale (0.5-4) | transform (0-7) | mirror (SCREEN or none)
                                          JSON {ok, reverted, why, previous:{..}, now:{..}}   Reads the result back; if the screen did not take it, the
                                          old setting is put back. `previous` is what to apply again for "undo".
-  sd-displays save                       remember today's layout of every screen under its identity (make+model+serial), in settings key "displays"
-  sd-displays ensure                     put a remembered layout back where a screen has drifted from it (screens with nothing remembered are left alone)
+  sd-displays save                       remember today's layout of every screen under its identity (make+model+serial), in settings key "displays", and
+                                         ALSO as the layout of exactly this set of connected screens (key "displaySets": laptop alone and laptop + monitors
+                                         each keep their own)
+  sd-displays ensure                     put a remembered layout back where a screen has drifted from it: the one saved for exactly this set of screens when
+                                         there is one, else the per-screen one (screens with nothing remembered are left alone)
 
 SAFETY (this tool changes what is on the owner's screen):
   * It never writes any file under ~/.config/hypr and never loads anything into Hyprland. It only asks the running compositor, through
@@ -188,6 +191,13 @@ def settings_get():
     return json.loads(p.stdout) if p.returncode == 0 else {}
 
 
+def set_key(mons):
+    """a short stable name for THIS set of connected screens: 12 hex characters of a hash of their identities"""
+    import hashlib
+    ids = sorted(m["key"] for m in mons if not m["disabled"])
+    return hashlib.sha256("\n".join(ids).encode()).hexdigest()[:12]
+
+
 def cmd_save(a):
     try: mons = live()
     except RuntimeError as e: return fail(str(e))
@@ -198,15 +208,23 @@ def cmd_save(a):
     # mirror is stored by screen name (it only means something with the same screens connected)
     p = subprocess.run([os.path.join(HERE, "sd-settings"), "set", "displays", json.dumps(d)], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
     if p.returncode != 0: return fail("could not save: %s" % (p.stderr or "").strip()[:100])
-    return say({"ok": True, "saved": sorted(d.keys())})
+    try: sets = settings_get().get("displaySets") or {}
+    except (OSError, ValueError, subprocess.SubprocessError): sets = {}
+    if not isinstance(sets, dict): sets = {}
+    sk = set_key(mons); sets.pop(sk, None); sets[sk] = d          # newest last; the settings file keeps at most 8
+    while len(sets) > 8: sets.pop(next(iter(sets)))
+    p = subprocess.run([os.path.join(HERE, "sd-settings"), "set", "displaySets", json.dumps(sets)], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+    if p.returncode != 0: return fail("could not save: %s" % (p.stderr or "").strip()[:100])
+    return say({"ok": True, "saved": sorted(d.keys()), "set": sk})
 
 
 def cmd_ensure(a):
-    try: mons = live(); saved = (settings_get().get("displays") or {})
+    try:
+        mons = live(); cfg = settings_get(); saved = (cfg.get("displays") or {}); sets = cfg.get("displaySets") or {}
     except RuntimeError as e: return fail(str(e))
+    if isinstance(sets, dict) and isinstance(sets.get(set_key(mons)), dict) and sets[set_key(mons)]: saved = sets[set_key(mons)]
     done = []
     if not isinstance(saved, dict): saved = {}
-    # screens that are mirrored to another first, so an arrangement is never fought over
     for m in mons:
         want = saved.get(m["key"])
         if m["disabled"] or not isinstance(want, dict): continue

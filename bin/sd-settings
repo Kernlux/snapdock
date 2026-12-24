@@ -56,6 +56,9 @@ DEFAULTS = {
     "helper": False,        # Help helper (AI answers from the guide): OFF until the user turns it on AND gives their own key
     "marqueeGlow": True,
     "winControls": True,
+    "language": "auto",         # auto = the computer's language, or one of SnapDock's own list (en es fr de ... uz); English where a text is not translated
+    "sendFollow": True,         # Ctrl+Super+Shift+N sends the window to workspace N and goes with it (false = the window goes alone)
+    "snapKeys": True,           # Ctrl+Alt+digit/M/N/B snap keys are registered with the compositor at runtime (never written to a Hyprland file)
     "snapPicker": True,     # layout panel when a window is dragged to the top edge
     "snapAssist": True,     # after a snap, offer the other windows for the empty spots    # the small control pill on the focused window + drag-to-edge
     "voice": False,         # optional voice search (needs whisper-cpp + a model); OFF until the user turns it on
@@ -66,6 +69,8 @@ DEFAULTS = {
     "searchAi": False,      # search: opt-in AI query understanding (default fully local)
     "autoHalves": True,     # a new window opening over one big window pairs with it, left | right
     "clock24h": False,      # clock suite: 12h (default) / 24h
+    "hideOmarchyDock": False,   # ON: Omarchy's own app dock is turned off with Omarchy's own setting (`omarchy dock visibility off`); given back by OFF or when SnapDock stops
+    "looksNoticeSeen": False,   # the one-time "New dock looks" card after an update has been shown
     "hideStockBar": False,  # OFF by default: the Omarchy bar (with all its plugins) is never hidden unless you switch this on. On: the SnapDock bar REPLACES it (it returns the moment ours stops)
     "bar": False,           # SnapDock's own top bar replaces the stock bar: OFF until the user turns it on (the stock bar returns by itself if ours ever stops)
     "docksRestored30": False,   # set once: 4.0.0-30 switched every dock that an earlier build had switched off back on, one time
@@ -217,9 +222,10 @@ def clean(d):
         if len(pins) >= MAX_PINS: break
     o["pins"] = pins
     o["iconSize"] = one_of(d.get("iconSize"), (36, 40, 48, 60, 64, 76, 96), DEFAULTS["iconSize"]) if isinstance(d.get("iconSize"), (int, float)) and not isinstance(d.get("iconSize"), bool) else DEFAULTS["iconSize"]
-    for k in ("animations", "updatesBadge", "updatesIncludeSystem", "helper", "marqueeGlow", "winControls", "snapPicker", "snapAssist", "voice", "searchAi", "autoHalves", "clock24h", "bar", "hideStockBar", "virtualDocks", "docksRestored30", "dockExpanded"):
+    for k in ("animations", "updatesBadge", "updatesIncludeSystem", "helper", "marqueeGlow", "winControls", "sendFollow", "snapKeys", "snapPicker", "snapAssist", "voice", "searchAi", "autoHalves", "clock24h", "bar", "hideStockBar", "hideOmarchyDock", "looksNoticeSeen", "virtualDocks", "docksRestored30", "dockExpanded"):
         o[k] = d[k] if isinstance(d.get(k), bool) else DEFAULTS[k]
     o["updatesHours"] = num(d.get("updatesHours"), 1, 48, 6, int)
+    o["language"] = one_of(d.get("language"), ("auto", "en", "es", "fr", "de", "pt", "it", "nl", "pl", "sv", "da", "nb", "fi", "is", "tr", "el", "hu", "lt", "ga", "ca", "bs", "ar", "ur", "hi", "bn", "ta", "si", "th", "vi", "fil", "ja", "ko", "zh", "uz"), "auto")
     o["wave"] = one_of(d.get("wave"), ("off", "subtle", "normal", "strong"), "normal")
     o["menus"] = one_of(d.get("menus"), ("off", "slide"), "off")
     o["menuStyle"] = one_of(d.get("menuStyle"), ("classic", "glassA", "glassB", "glassC"), "classic")
@@ -315,16 +321,26 @@ def clean(d):
     o["dockprimary"] = d["dockprimary"] if isinstance(d.get("dockprimary"), str) and MON_RE.fullmatch(d["dockprimary"]) else ""
     # remembered display layout (sd-displays): screen identity -> checked mode/position/scale/rotation/mirror. The dock re-applies these through
     # the compositor, so every field has an exact shape; anything else is dropped.
-    dsp = {}
-    if isinstance(d.get("displays"), dict):
-        for k, v in list(d["displays"].items())[:16]:
-            if not (isinstance(k, str) and MON_RE.fullmatch(k) and isinstance(v, dict)): continue
-            md, ps = v.get("mode"), v.get("pos")
-            sc, tr = num(v.get("scale"), 0.5, 4, None), num(v.get("transform"), 0, 7, None, int)
-            if not (isinstance(md, str) and re.fullmatch(r"\d{3,5}x\d{3,5}@\d{1,3}(\.\d{1,3})?", md) and isinstance(ps, str) and re.fullmatch(r"-?\d{1,5}x-?\d{1,5}", ps) and sc is not None and tr is not None): continue
-            mr = v.get("mirror")
-            dsp[k] = {"mode": md, "pos": ps, "scale": sc, "transform": tr, "mirror": mr if isinstance(mr, str) and (mr == "none" or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}", mr)) else "none"}
-    o["displays"] = dsp
+    def clean_displays(src):
+        dsp = {}
+        if isinstance(src, dict):
+            for k, v in list(src.items())[:16]:
+                if not (isinstance(k, str) and MON_RE.fullmatch(k) and isinstance(v, dict)): continue
+                md, ps = v.get("mode"), v.get("pos")
+                sc, tr = num(v.get("scale"), 0.5, 4, None), num(v.get("transform"), 0, 7, None, int)
+                if not (isinstance(md, str) and re.fullmatch(r"\d{3,5}x\d{3,5}@\d{1,3}(\.\d{1,3})?", md) and isinstance(ps, str) and re.fullmatch(r"-?\d{1,5}x-?\d{1,5}", ps) and sc is not None and tr is not None): continue
+                mr = v.get("mirror")
+                dsp[k] = {"mode": md, "pos": ps, "scale": sc, "transform": tr, "mirror": mr if isinstance(mr, str) and (mr == "none" or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}", mr)) else "none"}
+        return dsp
+    o["displays"] = clean_displays(d.get("displays"))
+    # one remembered layout per SET of connected screens (key = 12 hex characters of a hash of their identities), at most 8 sets
+    ds = {}
+    if isinstance(d.get("displaySets"), dict):
+        for k, v in list(d["displaySets"].items())[:8]:
+            if isinstance(k, str) and re.fullmatch(r"[0-9a-f]{12}", k):
+                c = clean_displays(v)
+                if c: ds[k] = c
+    o["displaySets"] = ds
     # scrolling ticker (sd-ticker): every source is OFF unless the owner switched it on; ids and symbols must match strict patterns because they end up in a URL
     tk = d.get("ticker") if isinstance(d.get("ticker"), dict) else {}
     o["ticker"] = {"crypto": tk.get("crypto") is True, "stocks": tk.get("stocks") is True,

@@ -261,6 +261,26 @@
     "summary": "Put windows into halves, thirds, quarters or your own layout, then fill the empty spots."
   },
   {
+    "file": "top-bar.md",
+    "title": "SnapDock Bar: one top bar with all your plugins",
+    "keywords": [
+      "bar",
+      "top bar",
+      "omarchy bar",
+      "plugins",
+      "replace",
+      "double bar",
+      "two bars",
+      "snapdock bar",
+      "glass",
+      "clear",
+      "solid",
+      "tray",
+      "clock"
+    ],
+    "summary": "SnapDock Bar is a full Omarchy bar plugin: it hosts every plugin you use, so there is one bar and nothing is lost."
+  },
+  {
     "file": "troubleshooting.md",
     "title": "Troubleshooting",
     "keywords": [

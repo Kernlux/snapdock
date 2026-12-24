@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+# test hooks are inert in an installed copy: this tool reads no environment variable at all
+"""sd-barlook FILE LOOK - give the generated SnapDock Bar its SnapDock look (a | b | c).
+
+FILE is the Bar.qml of the COPY of Omarchy's bar that `snapdock omarchy-bar` made (never Omarchy's own file).
+The look is one exact-text replacement of the bar's background rectangle, nothing else:
+  a  Islands look   a dark sheen and a blue accent line on the inner edge
+  b  Edge-less      no panel at all: the widgets float on the desktop
+  c  Glass strip    one light glass strip with a bright hairline on the inner edge
+If the text to replace is not found (Omarchy changed its bar), the copy is left exactly as Omarchy made it and this exits 3,
+so the bar is then simply the stock look: it can never break the bar.
+No network, no commands run, reads and writes only FILE.
+"""
+import sys
+
+ANCHOR = '''      Rectangle {
+        anchors.fill: parent
+        color: root.transparent ? "transparent" : (root.glassy ? root.glassBackground : root.background)
+      }
+'''
+
+EDGE = '''        // SnapDock look: a line along the inner edge of the bar
+        Rectangle {
+          width: root.vertical ? %(px)d : parent.width
+          height: root.vertical ? parent.height : %(px)d
+          x: root.position === "left" ? parent.width - %(px)d : 0
+          y: root.position === "top" ? parent.height - %(px)d : 0
+          color: "%(line)s"
+        }
+'''
+
+def look(name):
+    if name == "b":     # edge-less: no panel
+        return ANCHOR.replace('color: root.transparent ? "transparent" : (root.glassy ? root.glassBackground : root.background)', 'color: "transparent"  // SnapDock look B: edge-less')
+    if name == "c":     # light glass strip
+        over = '''      // SnapDock look C: light glass strip
+      Rectangle {
+        anchors.fill: parent
+        gradient: Gradient {
+          orientation: root.vertical ? Gradient.Horizontal : Gradient.Vertical
+          GradientStop { position: 0.0; color: "#26ffffff" }
+          GradientStop { position: 1.0; color: "#0affffff" }
+        }
+''' + EDGE % {"px": 1, "line": "#66ffffff"} + "      }\n"
+        return ANCHOR + over
+    over = '''      // SnapDock look A: islands (dark sheen, blue accent line)
+      Rectangle {
+        anchors.fill: parent
+        gradient: Gradient {
+          orientation: root.vertical ? Gradient.Horizontal : Gradient.Vertical
+          GradientStop { position: 0.0; color: "#14ffffff" }
+          GradientStop { position: 1.0; color: "#33000000" }
+        }
+''' + EDGE % {"px": 2, "line": "#ff4f8cff"} + "      }\n"
+    return ANCHOR + over
+
+def main():
+    if len(sys.argv) != 3 or sys.argv[2] not in ("a", "b", "c"):
+        print("usage: sd-barlook FILE a|b|c", file=sys.stderr); return 64
+    p = sys.argv[1]
+    s = open(p, encoding="utf-8").read()
+    if "SnapDock look" in s:
+        s = s  # already patched: start again from the fresh copy only
+        print("already has a SnapDock look: make a fresh copy first", file=sys.stderr); return 4
+    if s.count(ANCHOR) != 1:
+        print("Omarchy's bar changed: the stock look is kept", file=sys.stderr); return 3
+    open(p, "w", encoding="utf-8").write(s.replace(ANCHOR, look(sys.argv[2]), 1))
+    print("look " + sys.argv[2])
+    return 0
+
+sys.exit(main())

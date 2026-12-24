@@ -10,6 +10,7 @@ Click the **gear** icon at the right of the dock. A search box at the top filter
 
 ## Sections
 - **Screens & looks:** shortcuts to Wallpapers, Screensavers, Rabbit Ears and Radio; **Animations** (turn off for older graphics); **Dock wave** (Off, Subtle, Normal, Strong); **Light mode** (Automatic / On / Off); **Voice search**, **Voice engine**, **Voice key**, a speed test and the speech-model download; **Help & guide**, **Help helper (AI)** and **Helper key**.
+- **Dock looks:** right-click an empty spot on the dock and choose **Dock looks…** to see a picture of every look (Classic, Glass A, B, C, WAVE, and under More looks Glass D and Neon ring); one tap changes the dock and its menus together. After an update a card called **New dock looks** shows once with the same pictures and a **Keep Classic** button; it never changes anything until you tap a picture.
 - **Monitors & dock:** dock on or off per screen; **Clock face**; **Icon size** (Small, Medium, Large). Icons also shrink to fit a screen.
 - **Snapping & layouts:** **Layout panel when dragging**; **Snap assist**; **Window controls** (the pill on each window and dragging to an edge); "New window joins the one on screen"; Snap layouts; Custom layouts.
 - **Share mouse & keyboard:** opens that card.
