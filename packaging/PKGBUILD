@@ -1,10 +1,10 @@
-# Maintainer: Omarchy Development Labs
+# Maintainer: Kernlux Development Labs
 pkgname=snapdock
 pkgver=4.0.0
-pkgrel=66
+pkgrel=67
 pkgdesc="SnapDock 4.0 - stable, event-driven Quickshell dock for Omarchy: snap layouts on every monitor, cards, search, Share mouse & keyboard"
 arch=(any)
-license=('LicenseRef-Snapdock')
+license=('MIT')
 depends=(quickshell hyprland python)
 optdepends=('mpv: 1UP Radio playback' 'yt-dlp: 1UP Radio playback' 'grim: screenshots' 'slurp: screenshot area picker' 'wl-clipboard: copy buttons' 'imagemagick: wallpaper thumbnails' 'qt6-multimedia: Live TV' 'lan-mouse: Share mouse & keyboard card (install with: pacman -S lan-mouse)' 'ollama: optional local AI for the Help helper (nothing leaves your computer)' 'pacman-contrib: the update count badge on the Omarchy Store icon (read-only checkupdates)' 'whisper-cpp: optional voice search (off by default; needs AVX2 and 4 GB RAM; model is downloaded only when you press Download)')
 # no install= scriptlet and no hooks: package only copies files.
@@ -27,4 +27,5 @@ package() {
   install -Dm644 "$_src/packaging/snapdock-bar.service" "$pkgdir/usr/lib/systemd/user/snapdock-bar.service"
   install -Dm644 "$_src/packaging/snapdock-widgets.service" "$pkgdir/usr/lib/systemd/user/snapdock-widgets.service"
   install -Dm644 "$_src/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 "$_src/THIRD-PARTY.md" "$pkgdir/usr/share/licenses/$pkgname/THIRD-PARTY.md"
 }

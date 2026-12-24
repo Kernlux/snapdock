@@ -4,6 +4,8 @@ A dock, window snapping and an optional top bar for Hyprland on Arch Linux and O
 
 **Status: in testing.** It runs daily on our own machines. It is a young project: expect rough edges, and tell us about them (info@omarchystore.com).
 
+**License: MIT** (SPDX `MIT`), Copyright (c) 2026 Kernlux Development Labs.
+
 ![The SnapDock label, pinned apps and dock tools on the Omarchy bar](screenshots/bar.png)
 
 ![The SnapDock dock](screenshots/dock.png)
@@ -13,7 +15,7 @@ A dock, window snapping and an optional top bar for Hyprland on Arch Linux and O
 This downloads the package, checks its checksum, installs it with your own `sudo` password in your own terminal, and starts SnapDock. Nothing is installed in the background.
 
 ```
-cd ~ && curl -fLO https://codeberg.org/kernlux/snapdock/releases/download/v4.0.0-66/snapdock-4.0.0-66-any.pkg.tar.zst && echo "f9d18e06a7e8af27a7e4f9dd1b50ab317aaee542f845e70cf7d3d7f10fd139b7  snapdock-4.0.0-66-any.pkg.tar.zst" | sha256sum -c - && sudo pacman -U snapdock-4.0.0-66-any.pkg.tar.zst && systemctl --user enable --now snapdock.service
+cd ~ && curl -fLO https://codeberg.org/kernlux/snapdock/releases/download/v4.0.0-67/snapdock-4.0.0-67-any.pkg.tar.zst && echo "070338f758d74f5096cee5a6b34583c1de2ff719c26a7660cd67ea4a85874129  snapdock-4.0.0-67-any.pkg.tar.zst" | sha256sum -c - && sudo pacman -U snapdock-4.0.0-67-any.pkg.tar.zst && systemctl --user enable --now snapdock.service
 ```
 
 Installing replaces an older SnapDock and restarts the dock for a few seconds. Your settings (`~/.config/snapdock`) are kept.
@@ -71,8 +73,8 @@ cd snapdock && bash build-pkg.sh
 
 The package lands in `dist/`.
 
-## Licence
+## License
 
-Free to use on any number of computers. You may not sell it, publish modified copies or include it in another product without written permission: see `LICENSE`. The three small bar-widget plugins in `omarchy-plugins/` declare the MIT licence in their manifests so Omarchy can list them.
+MIT (SPDX: `MIT`), Copyright (c) 2026 Kernlux Development Labs. See [`LICENSE`](LICENSE). Credits for the lens technique, the brand-mark icons (which the MIT license does not cover) and the services and programs SnapDock talks to are in [`THIRD-PARTY.md`](THIRD-PARTY.md).
 
 Developer: Kernlux Development Labs.
