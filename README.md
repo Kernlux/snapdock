@@ -15,7 +15,7 @@ A dock, window snapping and an optional top bar for Hyprland on Arch Linux and O
 This downloads the package, checks its checksum, installs it with your own `sudo` password in your own terminal, and starts SnapDock. Nothing is installed in the background.
 
 ```
-cd ~ && curl -fLO https://codeberg.org/kernlux/snapdock/releases/download/v4.0.0-67/snapdock-4.0.0-67-any.pkg.tar.zst && echo "070338f758d74f5096cee5a6b34583c1de2ff719c26a7660cd67ea4a85874129  snapdock-4.0.0-67-any.pkg.tar.zst" | sha256sum -c - && sudo pacman -U snapdock-4.0.0-67-any.pkg.tar.zst && systemctl --user enable --now snapdock.service
+cd ~ && curl -fLO https://codeberg.org/kernlux/snapdock/releases/download/v4.0.0-68/snapdock-4.0.0-68-any.pkg.tar.zst && echo "ff350d08a56f5a48d9d786fb1870e1c87f1797c262a2740c91abfa54c2540979  snapdock-4.0.0-68-any.pkg.tar.zst" | sha256sum -c - && sudo pacman -U snapdock-4.0.0-68-any.pkg.tar.zst && systemctl --user enable --now snapdock.service
 ```
 
 Installing replaces an older SnapDock and restarts the dock for a few seconds. Your settings (`~/.config/snapdock`) are kept.

@@ -11,7 +11,7 @@ BarWidget {
   id: root
   moduleName: "kernlux.snapdock-face"
   implicitWidth: face.width
-  implicitHeight: face.height
+  implicitHeight: root.vertical ? face.height : root.barSize    // the bar aligns a widget to its top: be as tall as the bar and centre the face inside
 
   readonly property var styles: ["analog", "digital", "flip", "minimal", "neon", "crystal", "classic", "aqua", "ring"]
   property string faceStyle: "analog"

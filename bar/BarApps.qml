@@ -16,7 +16,7 @@ Row {
       id: it
       required property string modelData
       readonly property var entry: { var all = DesktopEntries.applications.values; return all.length >= 0 ? DesktopEntries.byId(modelData) : null }   // reads the list so the entry is looked up again once the app list has loaded
-      readonly property string iconSrc: entry && entry.icon ? Quickshell.iconPath(entry.icon, true) : ""
+      readonly property string iconSrc: entry && entry.icon ? (["com.omarchystore.Store", "omarchy-store", "omarchy-store-desktop"].indexOf(entry.icon) >= 0 ? Qt.resolvedUrl("omarchy-store.png") : Quickshell.iconPath(entry.icon, true)) : ""
       width: ba.px; height: ba.px
       anchors.verticalCenter: parent ? parent.verticalCenter : undefined
       Image { anchors.fill: parent; visible: it.iconSrc !== ""; source: it.iconSrc; sourceSize: Qt.size(ba.px * 2, ba.px * 2); smooth: true; asynchronous: true; cache: true }

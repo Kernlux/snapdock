@@ -14,8 +14,13 @@ import qs.Ui
 BarWidget {
   id: root
   moduleName: "kernlux.snapdock-strip"
-  implicitWidth: grid.implicitWidth
-  implicitHeight: grid.implicitHeight
+  // The bar's own slots align a widget to the TOP of the bar, so a widget that is shorter than the bar sits too high ("SnapDock" pill 4 px above
+  // the workspace numbers). A widget on a horizontal bar is therefore exactly as tall as the bar and centres its content inside itself; a widget on a vertical
+  // bar is as wide as the bar.
+  readonly property int edge: 6          // a little room before and after the strip, so it does not touch the workspace numbers
+  readonly property int cell: Math.max(14, barSize - 8)   // one icon cell: every app icon, every tool glyph and the label's height use it
+  implicitWidth: root.vertical ? root.barSize : grid.implicitWidth + 2 * edge
+  implicitHeight: root.vertical ? grid.implicitHeight : root.barSize
 
   readonly property var toolIds: ["fuel", "clock", "calendar", "calc", "notes", "radio", "tv", "wallpaper", "saver", "launchpad", "shot", "snap", "lanmouse", "displays", "settings"]
   readonly property var toolGlyph: ({
@@ -95,11 +100,13 @@ BarWidget {
     columns: root.vertical ? 1 : 100
     spacing: 8
     padding: 0
-    anchors.verticalCenter: parent ? parent.verticalCenter : undefined
+    x: root.vertical ? 0 : root.edge
+    anchors.verticalCenter: root.vertical ? undefined : parent.verticalCenter
+    anchors.horizontalCenter: root.vertical ? parent.horizontalCenter : undefined
 
     Rectangle {   // the SnapDock label: one click opens SnapDock settings
       visible: root.showLabel
-      width: label.implicitWidth + 16; height: Math.max(16, root.barSize - 10); radius: height / 2
+      width: label.implicitWidth + 16; height: root.cell; radius: height / 2
       color: labelHit.containsMouse ? Qt.rgba(0.31, 0.55, 1, 0.38) : Qt.rgba(0.31, 0.55, 1, 0.20)
       border.width: 1; border.color: Qt.rgba(0.31, 0.55, 1, 0.75)
       Text {
@@ -125,8 +132,8 @@ BarWidget {
         id: appItem
         required property string modelData
         readonly property var entry: { var all = DesktopEntries.applications.values; return all.length >= 0 ? DesktopEntries.byId(modelData) : null }
-        readonly property string iconSrc: entry && entry.icon ? Quickshell.iconPath(entry.icon, true) : ""
-        readonly property int px: Math.max(14, root.barSize - 8)
+        readonly property string iconSrc: entry && entry.icon ? (["com.omarchystore.Store", "omarchy-store", "omarchy-store-desktop"].indexOf(entry.icon) >= 0 ? Qt.resolvedUrl("omarchy-store.png") : Quickshell.iconPath(entry.icon, true)) : ""
+        readonly property int px: root.cell
         width: px; height: px
         Image {
           anchors.fill: parent; visible: appItem.iconSrc !== ""; source: appItem.iconSrc
@@ -155,12 +162,13 @@ BarWidget {
         id: toolItem
         required property string modelData
         readonly property bool isFuel: modelData === "fuel"
-        implicitWidth: tRow.implicitWidth; implicitHeight: Math.max(16, root.barSize - 8)
+        implicitWidth: Math.max(root.cell, tRow.implicitWidth); implicitHeight: root.cell   // every tool is at least one icon cell wide: even spacing
         width: implicitWidth; height: implicitHeight
         Row {
           id: tRow
           spacing: 4
           anchors.verticalCenter: parent.verticalCenter
+          anchors.horizontalCenter: parent.horizontalCenter
           Text {
             textFormat: Text.PlainText
             text: root.toolGlyph[toolItem.modelData] || ""

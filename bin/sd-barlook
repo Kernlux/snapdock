@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
 # test hooks are inert in an installed copy: this tool reads no environment variable at all
-"""sd-barlook FILE LOOK - give the generated SnapDock Bar its SnapDock look (a | b | c).
+"""sd-barlook FILE LOOK - give the generated SnapDock Bar its SnapDock look. LOOK (a | b | c) is the starting look.
 
 FILE is the Bar.qml of the COPY of Omarchy's bar that `snapdock omarchy-bar` made (never Omarchy's own file).
-The look is one exact-text replacement of the bar's background rectangle, nothing else:
-  a  Islands look   a dark sheen and a blue accent line on the inner edge
-  b  Edge-less      no panel at all: the widgets float on the desktop
-  c  Glass strip    one light glass strip with a bright hairline on the inner edge
+The look is one exact-text replacement of the bar's background rectangle, nothing else. The block it adds LIVE-follows SnapDock's own
+settings file (~/.config/snapdock/settings.json, read as data: every value is checked against a fixed list) so that changing the dock look,
+the dock material or the bar look in SnapDock Settings changes the bar at once, without a reinstall or a restart:
+  dock look classic, material off:   the bar look you chose (Settings > Top bar > Look)
+      a  Islands look   a dark sheen and a blue accent line on the inner edge
+      b  Edge-less      no panel at all: the widgets float on the desktop
+      c  Glass strip    one light glass strip with a bright hairline on the inner edge
+  any glass dock look (glass A-D, Wave, Neon) or a dock material (cobalt, smoke): the bar wears the SAME glass as the dock (the palette of
+      shell/GlassFace.qml: a smoky see-through body, a soft specular band, a rim light along the inner edge). Pale frost is drawn as the
+      smoky family glass in the bar so the bar's light text stays readable.
 If the text to replace is not found (Omarchy changed its bar), the copy is left exactly as Omarchy made it and this exits 3,
 so the bar is then simply the stock look: it can never break the bar.
-No network, no commands run, reads and writes only FILE.
+No network, no commands run, reads and writes only FILE (the QML it adds only reads the settings file and draws).
 """
 import sys
 
@@ -19,40 +25,122 @@ ANCHOR = '''      Rectangle {
       }
 '''
 
-EDGE = '''        // SnapDock look: a line along the inner edge of the bar
-        Rectangle {
-          width: root.vertical ? %(px)d : parent.width
-          height: root.vertical ? parent.height : %(px)d
-          x: root.position === "left" ? parent.width - %(px)d : 0
-          y: root.position === "top" ? parent.height - %(px)d : 0
-          color: "%(line)s"
+BLOCK = '''      Rectangle {
+        anchors.fill: parent
+        color: sdLook.glassOn || sdLook.look === "b" ? "transparent" : (root.transparent ? "transparent" : (root.glassy ? root.glassBackground : root.background))  // SnapDock look B: edge-less
+      }
+      // SnapDock look: follows the dock's look live. A = islands (dark sheen, blue accent line), B = edge-less, C = light glass strip;
+      // a glass dock look or material = the dock's own glass (same palette as the dock's GlassFace). Starting look: INITIAL.
+      Item {
+        id: sdLook
+        anchors.fill: parent
+        property string look: "INITIAL"      // a | b | c
+        property string dockStyle: "classic"
+        property string glass: "off"
+        readonly property string tone: dockStyle !== "classic" && glass === "off" ? (dockStyle === "wave" ? "wave" : dockStyle === "neon" ? "family" : "frost") : glass
+        readonly property bool glassOn: tone !== "off"
+        readonly property var pal: tone === "cobalt"
+          ? { top: "#d92a52b4", mid: "#e5122766", bot: "#f2060a1c", edge: "#8cffffff", spec: "#1affffff" }
+          : tone === "smoke"
+          ? { top: "#e0343c52", mid: "#e0181c29", bot: "#f00a0c14", edge: "#80ffffff", spec: "#1affffff" }
+          : tone === "wave"
+          ? { top: "#bf2a3140", mid: "#b8181b27", bot: "#cc0b0d14", edge: "#f046dcd3", spec: "#26ffffff" }
+          : { top: "#bf2a3140", mid: "#b8181b27", bot: "#cc0b0d14", edge: "#80ffffff", spec: "#1affffff" }
+        function read(t) {
+          var d = null
+          try { d = JSON.parse(t) } catch (e) { return }
+          if (!d || typeof d !== "object") return
+          var l = String(d.barLook)
+          look = (l === "a" || l === "b" || l === "c") ? l : "INITIAL"
+          var s = String(d.dockStyle)
+          dockStyle = ["classic", "glassA", "glassB", "glassC", "glassD", "wave", "neon"].indexOf(s) >= 0 ? s : "classic"
+          var g = String(d.glass)
+          glass = (g === "cobalt" || g === "smoke") ? g : "off"
         }
-'''
+        FileView {
+          path: Quickshell.env("HOME") + "/.config/snapdock/settings.json"
+          watchChanges: true
+          onFileChanged: reload()
+          onLoaded: sdLook.read(text())
+        }
 
-def look(name):
-    if name == "b":     # edge-less: no panel
-        return ANCHOR.replace('color: root.transparent ? "transparent" : (root.glassy ? root.glassBackground : root.background)', 'color: "transparent"  // SnapDock look B: edge-less')
-    if name == "c":     # light glass strip
-        over = '''      // SnapDock look C: light glass strip
-      Rectangle {
-        anchors.fill: parent
-        gradient: Gradient {
-          orientation: root.vertical ? Gradient.Horizontal : Gradient.Vertical
-          GradientStop { position: 0.0; color: "#26ffffff" }
-          GradientStop { position: 1.0; color: "#0affffff" }
+        Rectangle {           // the dock's glass: body, specular band, rim light on the inner edge
+          anchors.fill: parent
+          visible: sdLook.glassOn
+          gradient: Gradient {
+            orientation: root.vertical ? Gradient.Horizontal : Gradient.Vertical
+            GradientStop { position: 0.0; color: sdLook.pal.top }        // the dock's body runs top -> mid -> bot over a tall panel; a thin bar is shown the lit part of it
+            GradientStop { position: 1.0; color: sdLook.pal.mid }
+          }
+          Rectangle {
+            anchors.fill: parent
+            gradient: Gradient {
+              orientation: root.vertical ? Gradient.Horizontal : Gradient.Vertical
+              GradientStop { position: 0.0; color: sdLook.pal.spec }
+              GradientStop { position: 0.6; color: "#00ffffff" }
+            }
+          }
+          Rectangle {         // the glow inside the rim (Wave: the dock's soft teal glow, NeonRim)
+            visible: sdLook.tone === "wave"
+            width: root.vertical ? 9 : parent.width
+            height: root.vertical ? parent.height : 9
+            x: root.position === "right" ? parent.width - 9 : 0
+            y: root.position === "bottom" ? parent.height - 9 : 0
+            gradient: Gradient {
+              orientation: root.vertical ? Gradient.Horizontal : Gradient.Vertical
+              GradientStop { position: 0.0; color: (root.position === "left" || root.position === "top") ? "#2046dcd3" : "#0046dcd3" }
+              GradientStop { position: 1.0; color: (root.position === "left" || root.position === "top") ? "#0046dcd3" : "#2046dcd3" }
+            }
+          }
+          Rectangle {         // the rim on the edge that touches the screen edge, like the dock's teal line (Wave: 2 px teal; others: 1 px light)
+            width: root.vertical ? (sdLook.tone === "wave" ? 2 : 1) : parent.width
+            height: root.vertical ? parent.height : (sdLook.tone === "wave" ? 2 : 1)
+            x: root.position === "right" ? parent.width - width : 0
+            y: root.position === "bottom" ? parent.height - height : 0
+            color: sdLook.pal.edge
+          }
+          Rectangle {         // the inner edge (towards the windows) catches a faint light
+            width: root.vertical ? 1 : parent.width
+            height: root.vertical ? parent.height : 1
+            x: root.position === "left" ? parent.width - 1 : 0
+            y: root.position === "top" ? parent.height - 1 : 0
+            color: "#33ffffff"
+          }
         }
-''' + EDGE % {"px": 1, "line": "#66ffffff"} + "      }\n"
-        return ANCHOR + over
-    over = '''      // SnapDock look A: islands (dark sheen, blue accent line)
-      Rectangle {
-        anchors.fill: parent
-        gradient: Gradient {
-          orientation: root.vertical ? Gradient.Horizontal : Gradient.Vertical
-          GradientStop { position: 0.0; color: "#14ffffff" }
-          GradientStop { position: 1.0; color: "#33000000" }
+        Rectangle {           // look A: islands (dark sheen, blue accent line)
+          anchors.fill: parent
+          visible: !sdLook.glassOn && sdLook.look === "a"
+          gradient: Gradient {
+            orientation: root.vertical ? Gradient.Horizontal : Gradient.Vertical
+            GradientStop { position: 0.0; color: "#14ffffff" }
+            GradientStop { position: 1.0; color: "#33000000" }
+          }
+          Rectangle {
+            width: root.vertical ? 2 : parent.width
+            height: root.vertical ? parent.height : 2
+            x: root.position === "left" ? parent.width - 2 : 0
+            y: root.position === "top" ? parent.height - 2 : 0
+            color: "#ff4f8cff"
+          }
         }
-''' + EDGE % {"px": 2, "line": "#ff4f8cff"} + "      }\n"
-    return ANCHOR + over
+        Rectangle {           // look C: light glass strip with a hairline on the inner edge
+          anchors.fill: parent
+          visible: !sdLook.glassOn && sdLook.look === "c"
+          gradient: Gradient {
+            orientation: root.vertical ? Gradient.Horizontal : Gradient.Vertical
+            GradientStop { position: 0.0; color: "#26ffffff" }
+            GradientStop { position: 1.0; color: "#0affffff" }
+          }
+          Rectangle {
+            width: root.vertical ? 1 : parent.width
+            height: root.vertical ? parent.height : 1
+            x: root.position === "left" ? parent.width - 1 : 0
+            y: root.position === "top" ? parent.height - 1 : 0
+            color: "#66ffffff"
+          }
+        }
+      }
+'''
 
 def main():
     if len(sys.argv) != 3 or sys.argv[2] not in ("a", "b", "c"):
@@ -60,11 +148,10 @@ def main():
     p = sys.argv[1]
     s = open(p, encoding="utf-8").read()
     if "SnapDock look" in s:
-        s = s  # already patched: start again from the fresh copy only
         print("already has a SnapDock look: make a fresh copy first", file=sys.stderr); return 4
     if s.count(ANCHOR) != 1:
         print("Omarchy's bar changed: the stock look is kept", file=sys.stderr); return 3
-    open(p, "w", encoding="utf-8").write(s.replace(ANCHOR, look(sys.argv[2]), 1))
+    open(p, "w", encoding="utf-8").write(s.replace(ANCHOR, BLOCK.replace("INITIAL", sys.argv[2]), 1))
     print("look " + sys.argv[2])
     return 0
 

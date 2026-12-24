@@ -28,7 +28,7 @@ BarWidget {
     spacing: 0
     WidgetButton {
       bar: root.bar
-      text: "\u{F05B0}"
+      text: "\u{F06F2}"
       tooltipText: strings.t("min")
       onPressed: function(b) { if (b === Qt.RightButton) root.winKey("unminimize"); else root.winKey("min") }
     }
