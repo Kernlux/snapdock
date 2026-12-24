@@ -94,6 +94,20 @@ Scope {
     var u = Snap.usable(m), n = 10, w = n * stripPill + (n - 1) * stripGap + 24, h = stripPill + 16
     return { x: Math.round(u.x + (u.w - w) / 2), y: Math.round(u.y + (u.h - h) / 2), w: w, h: h }   // middle of the usable area: clear of the bars, the dock (any side) and every snap edge
   }
+  // The same numbers also sit in the TOP CORNER of every screen, over the left end of the top bar (where the bar's own workspace numbers are), so a window can be
+  // dropped on a number there like on the bar's own numbers. Shown only while a window is dragged by its handle, drawn over the bar, click-through.
+  readonly property int cornerPill: 28
+  readonly property int cornerGap: 2
+  function cornerGeom(m) {
+    var r = Snap.rectOf(m), top = (m.reserved && m.reserved[1] > 0) ? m.reserved[1] : 28
+    var h = Math.max(24, Math.min(44, top)), w = 10 * cornerPill + 9 * cornerGap + 12
+    return { x: Math.round(r.x + 6), y: Math.round(r.y), w: w, h: h }
+  }
+  function cornerHit(g, px, py) {
+    if (px < g.x || px > g.x + g.w || py < g.y || py > g.y + g.h) return 0
+    var i = Math.floor((px - g.x - 6) / (cornerPill + cornerGap)) + 1
+    return (i >= 1 && i <= 10) ? i : 0
+  }
   function stripHit(g, px, py) {
     if (px < g.x - 6 || px > g.x + g.w + 6 || py < g.y - 6 || py > g.y + g.h + 6) return 0
     var i = Math.floor((px - g.x - 12 + stripGap / 2) / (stripPill + stripGap)) + 1
@@ -109,7 +123,7 @@ Scope {
     var m = hy.pickMonitorAt(px, py)
     if (!m) { clearPreview(); return }
     var r = Snap.rectOf(m)
-    var sh = (gripping && dragLive) ? stripHit(stripGeom(m), px, py) : 0
+    var sh = (gripping && dragLive) ? (cornerHit(cornerGeom(m), px, py) || stripHit(stripGeom(m), px, py)) : 0
     wsSlot = sh
     if (sh) { pickerMon = ""; pickerG = null; pickerHit = null; previewPick = null; previewZone = "ws"; previewMon = m.name; previewRect = null; return }
     var g = (pickerMon === m.name && pickerG) ? pickerG : Snap.pickerGeom(m)
@@ -571,6 +585,26 @@ Scope {
           }
         }
       }
+      Rectangle {   // the same numbers in the top corner of the screen, over the left end of the top bar
+        id: cornerStrip
+        visible: pv.stripHere
+        readonly property var g: pv.stripHere ? wc.cornerGeom(wc.hy.monitorByName(pv.modelData.name) || { x: 0, y: 0, width: 0, height: 0, reserved: [0, 0, 0, 0] }) : ({ x: 0, y: 0, w: 0, h: 0 })
+        readonly property var slots: pv.stripHere ? wc.hy.slotsOf(pv.modelData.name) : []
+        x: g.x - pv.modelData.x; y: g.y - pv.modelData.y; width: g.w; height: g.h
+        radius: 8; color: "#f2161922"; border.color: "#664cc2ff"; border.width: 1
+        Repeater {
+          model: cornerStrip.slots
+          delegate: Rectangle {
+            id: cb
+            required property var modelData
+            readonly property bool hot: wc.previewZone === "ws" && wc.previewMon === pv.modelData.name && wc.wsSlot === modelData.slot
+            x: 6 + (modelData.slot - 1) * (wc.cornerPill + wc.cornerGap); y: 2; width: wc.cornerPill; height: cornerStrip.height - 4; radius: 6
+            color: hot ? "#2f84ff" : (modelData.n > 0 ? "#2b3142" : "#1d212d")
+            border.width: modelData.active ? 2 : 1; border.color: hot ? "#ffffff" : (modelData.active ? "#4cc2ff" : "#33ffffff")
+            Text { anchors.centerIn: parent; text: String(cb.modelData.slot); color: "#fff"; font.pixelSize: 14; font.bold: cb.hot }
+          }
+        }
+      }
       Rectangle {   // the layout panel
         id: panel
         visible: pv.panelHere
@@ -640,7 +674,9 @@ Scope {
       var m = wc.hy.monitorByName(mon); if (!m) return "{}"
       var g = wc.stripGeom(m), c = []
       for (var i = 1; i <= 10; i++) c.push({ slot: i, x: g.x + 12 + (i - 1) * (wc.stripPill + wc.stripGap) + wc.stripPill / 2, y: g.y + 8 + wc.stripPill / 2 })
-      return JSON.stringify({ geom: g, centres: c, block: wc.hy.monitorBlock(mon), on: wc.stripOn, hot: wc.wsSlot })
+      var cg = wc.cornerGeom(m), cc = []
+      for (var k = 1; k <= 10; k++) cc.push({ slot: k, x: cg.x + 6 + (k - 1) * (wc.cornerPill + wc.cornerGap) + wc.cornerPill / 2, y: cg.y + cg.h / 2 })
+      return JSON.stringify({ geom: g, centres: c, corner: { geom: cg, centres: cc }, block: wc.hy.monitorBlock(mon), on: wc.stripOn, hot: wc.wsSlot })
     }
     function info() {
       var p = null

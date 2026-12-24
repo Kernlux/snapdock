@@ -57,13 +57,10 @@ Card {
       { kind: "action", label: Tr.t("Download the speech model"), sub: Tr.t("74 MB from huggingface.co, checked against its published checksum before use"), cmd: ["%BIN%/sd-voice", "fetch-model"], kw: "voice download model whisper" }
     ] },
     { id: "bar", title: Tr.t("Top bar"), rows: [
-      { kind: "action", label: Tr.t("Use SnapDock Bar (all my plugins)"), sub: Tr.t("a full Omarchy bar plugin made from your Omarchy's own bar: every plugin you use loads as before; SnapDock's separate bar goes off"), cmd: ["%BIN%/snapdock", "omarchy-bar", "install"], kw: "snapdock bar omarchy bar replace plugins one bar two bars widgets host all plugins refresh update" },
-      { kind: "action", label: Tr.t("Go back to Omarchy's built-in bar"), sub: Tr.t("nothing is deleted; Omarchy also does this by itself if SnapDock Bar ever fails to load"), cmd: ["%BIN%/snapdock", "omarchy-bar", "remove"], kw: "omarchy bar reset built-in stock back" },
-      { kind: "info", label: Tr.t("SnapDock Bar runs INSIDE Omarchy's shell as a bar plugin, so Omarchy Store, voxtype, the tray and any number of other plugins are hosted exactly as on the stock bar, and Omarchy's own layout (omarchy bar move / put) still rules. After an Omarchy update press the first button again to refresh it."), kw: "safe fallback stock crash inside shell plugin" },
+      { kind: "barstate", label: Tr.t("Your top bar"), kw: "snapdock bar omarchy bar replace use switch plugins one bar two bars widgets host all plugins refresh update back built-in stock top bar not working nothing happens" },
       { kind: "action", label: Tr.t("Bar look: clear"), sub: Tr.t("no background (Omarchy's own bar setting)"), cmd: ["omarchy", "bar", "background", "none"], kw: "bar look background clear transparent none style a" },
       { kind: "action", label: Tr.t("Bar look: glass"), sub: Tr.t("see-through, blurred behind"), cmd: ["omarchy", "bar", "background", "glassy"], kw: "bar look background glass glassy blur style b" },
       { kind: "action", label: Tr.t("Bar look: solid"), sub: Tr.t("a solid bar"), cmd: ["omarchy", "bar", "background", "opaque"], kw: "bar look background solid opaque style c" },
-      { kind: "toggle", label: Tr.t("Use the SnapDock top bar"), sub: Tr.t("on: SnapDock Bar is your Omarchy bar, with all your plugins. off: Omarchy's own bar again"), key: "bar", def: false, kw: "top bar panel status waybar replace" },
       { kind: "toggle", label: Tr.t("Hide the Omarchy bar and ALL its plugins"), sub: Tr.t("off (default). on: only the SnapDock bar shows"), key: "hideStockBar", def: false, kw: "stock omarchy bar hide plugin two bars replace" },
       { kind: "barlooks", label: Tr.t("Look"), kw: "bar look style design islands edge-less glass strip a b c theme" },
       { kind: "barapps", label: Tr.t("Apps in the bar"), kw: "bar apps icons pinned launch shortcuts add" },
@@ -120,6 +117,24 @@ Card {
 
   Column {
     anchors.fill: parent; spacing: 8
+    Rectangle {   // SnapDock's own update: nothing happens until you press the button
+      id: updRow
+      visible: sc.pickKind === ""
+      width: parent.width; height: 40; radius: 10; color: "#1c1f2b"; border.color: sc.root.updState === "newer" ? "#2f84ff" : "#33ffffff"
+      Component.onCompleted: sc.root.updRefresh()
+      Text { x: 12; anchors.verticalCenter: parent.verticalCenter; width: parent.width - updBtn.width - 36; elide: Text.ElideRight; color: "#fff"; font.pixelSize: 13; font.weight: Font.DemiBold
+        text: "SnapDock " + (sc.root.updCurrent !== "" ? sc.root.updCurrent : "") + (sc.root.updState === "uptodate" ? "  " + Tr.t("You have the newest version.") : (sc.root.updState === "error" ? "  " + Tr.t("Could not reach the update page.") : (sc.root.updState === "opened" ? "  " + Tr.t("A window opened: follow the steps there.") : ""))) }
+      Rectangle {
+        id: updBtn
+        anchors { right: parent.right; rightMargin: 8; verticalCenter: parent.verticalCenter }
+        width: updBtnText.implicitWidth + 28; height: 26; radius: 13
+        color: sc.root.updState === "newer" ? (ubm.containsMouse ? "#3d8bff" : "#2f84ff") : (ubm.containsMouse ? "#2f3548" : "#2b3142"); border.color: "#44ffffff"
+        Text { id: updBtnText; anchors.centerIn: parent; color: "#fff"; font.pixelSize: 12; font.bold: sc.root.updState === "newer"
+          text: sc.root.updState === "checking" ? Tr.t("Checking ...") : (sc.root.updState === "newer" ? Tr.t("Update to version %1").replace("%1", sc.root.updLatest) : Tr.t("Check for update")) }
+        MouseArea { id: ubm; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+          onClicked: { if (sc.root.updState === "newer") sc.root.updRun(); else sc.root.updCheck() } }
+      }
+    }
     Rectangle {
       visible: sc.pickKind === ""
       width: parent.width; height: 34; radius: 17; color: "#1c1f2b"; border.color: "#33ffffff"
@@ -132,7 +147,7 @@ Card {
       }
     }
     Item {
-      width: parent.width; height: parent.height - (sc.pickKind === "" ? 42 : 0)
+      width: parent.width; height: parent.height - (sc.pickKind === "" ? 90 : 0)
     Flickable {
       anchors.fill: parent; contentHeight: col.implicitHeight + 24; clip: true; boundsBehavior: Flickable.StopAtBounds
       id: fl
@@ -159,7 +174,7 @@ Card {
               delegate: Loader {
                 required property var modelData
                 width: col.width      // only the width is set here: the row keeps its own height (a height bound to the loaded row made a binding loop that re-laid-out the whole card on every change = the slow scrolling)
-                sourceComponent: modelData.kind === "toggle" ? toggleRow : modelData.kind === "keybox" ? keyRow : modelData.kind === "voiceengine" ? voiceEngineRow : modelData.kind === "choice" ? choiceRow : modelData.kind === "monitors" ? monRow : modelData.kind === "barlooks" ? barLooksRow : modelData.kind === "barapps" ? barAppsRow : modelData.kind === "bartools" ? barToolsRow : modelData.kind === "deskwidgets" ? deskWidgetsRow : modelData.kind === "dockbuttons" ? dockButtonsRow : modelData.kind === "ticker" ? tickerRow : modelData.kind === "action" ? actionRow : modelData.kind === "clockfaces" ? clockFacesRow : modelData.kind === "docklooks" ? dockLooksRow : modelData.kind === "language" ? languageRow : infoRow
+                sourceComponent: modelData.kind === "toggle" ? toggleRow : modelData.kind === "keybox" ? keyRow : modelData.kind === "voiceengine" ? voiceEngineRow : modelData.kind === "choice" ? choiceRow : modelData.kind === "monitors" ? monRow : modelData.kind === "barstate" ? barStateRow : modelData.kind === "barlooks" ? barLooksRow : modelData.kind === "barapps" ? barAppsRow : modelData.kind === "bartools" ? barToolsRow : modelData.kind === "deskwidgets" ? deskWidgetsRow : modelData.kind === "dockbuttons" ? dockButtonsRow : modelData.kind === "ticker" ? tickerRow : modelData.kind === "action" ? actionRow : modelData.kind === "clockfaces" ? clockFacesRow : modelData.kind === "docklooks" ? dockLooksRow : modelData.kind === "language" ? languageRow : infoRow
                 property var row: modelData
               }
             }
@@ -651,6 +666,51 @@ Card {
           }
         }
       }
+    }
+  }
+  Component {
+    id: barStateRow
+    Column {
+      id: bsc
+      width: parent ? parent.width : 400; spacing: 8
+      readonly property var inf: sc.root.barInfo
+      readonly property bool known: inf !== null && inf !== undefined
+      readonly property bool ours: known && inf.ours === true
+      readonly property bool loaded: known && inf.loaded === true
+      Component.onCompleted: sc.root.refreshBarState()
+      Rectangle {
+        x: 12; width: parent.width - 24; height: statusCol.implicitHeight + 20; radius: 10
+        color: !bsc.known ? "#1d212d" : (bsc.ours && bsc.loaded ? "#16301f" : (bsc.ours ? "#3a2c12" : "#1d212d"))
+        border.width: 1; border.color: !bsc.known ? "#33ffffff" : (bsc.ours && bsc.loaded ? "#4cc27a" : (bsc.ours ? "#e0a030" : "#33ffffff"))
+        Column {
+          id: statusCol
+          x: 12; y: 10; width: parent.width - 24; spacing: 4
+          Text { width: parent.width; wrapMode: Text.Wrap; color: "#fff"; font.pixelSize: 14; font.bold: true
+            text: !bsc.known ? Tr.t("Checking your top bar ...") : (bsc.ours && bsc.loaded ? "SnapDock Bar is your top bar (look " + String(bsc.inf.look).toUpperCase() + "), loaded and running"
+              : (bsc.ours ? "SnapDock Bar is chosen, but Omarchy's shell does not show it running yet. Press the blue button." : "Your top bar is Omarchy's built-in bar (" + bsc.inf.active + ")")) }
+          Text { width: parent.width; wrapMode: Text.Wrap; color: "#b0ffffff"; font.pixelSize: 11; visible: bsc.known
+            text: bsc.ours ? ("On it: your Omarchy plugins, the SnapDock label, " + bsc.inf.apps + " pinned app" + (bsc.inf.apps === 1 ? "" : "s") + ", " + bsc.inf.tools + " dock tool" + (bsc.inf.tools === 1 ? "" : "s") + ", the clock face and the window buttons.") : Tr.t("Press the blue button: your plugins come with you.") }
+          Text { width: parent.width; wrapMode: Text.Wrap; color: "#ffd27a"; font.pixelSize: 11; visible: bsc.known && bsc.inf.stale === true
+            text: Tr.t("Omarchy was updated: press the blue button to refresh.") }
+        }
+      }
+      Row {
+        x: 12; spacing: 10
+        Rectangle {
+          width: Math.floor((bsc.width - 34) / 2); height: 34; radius: 17; color: sc.root.barBusy ? "#27406e" : (bbHit.containsMouse ? "#3d8bff" : "#2f84ff"); border.color: "#55ffffff"
+          Text { anchors.centerIn: parent; color: "#fff"; font.pixelSize: 13; font.bold: true; text: sc.root.barBusy ? Tr.t("Working ...") : (bsc.ours ? Tr.t("Refresh SnapDock Bar") : Tr.t("Use SnapDock Bar")) }
+          MouseArea { id: bbHit; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: sc.root.barUse() }
+        }
+        Rectangle {
+          width: Math.floor((bsc.width - 34) / 2); height: 34; radius: 17; color: bbk.containsMouse ? "#2f3548" : "#2b3142"; border.color: "#33ffffff"; opacity: bsc.ours ? 1 : 0.55
+          Text { anchors.centerIn: parent; color: "#fff"; font.pixelSize: 13; text: Tr.t("Back to Omarchy's bar") }
+          MouseArea { id: bbk; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: sc.root.barBack() }
+        }
+      }
+      Text { x: 12; width: parent.width - 24; wrapMode: Text.Wrap; visible: sc.root.barMsg !== ""; text: sc.root.barMsg
+        color: sc.root.barBusy ? "#cfd8ff" : (sc.root.barMsgOk ? "#6fe39a" : "#ff8a8a"); font.pixelSize: 12 }
+      Text { x: 12; width: parent.width - 24; wrapMode: Text.Wrap; color: "#88ffffff"; font.pixelSize: 11
+        text: Tr.t("All your Omarchy plugins keep working. If SnapDock Bar fails to load, Omarchy shows its own bar again.") }
     }
   }
   Component {

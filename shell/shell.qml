@@ -337,9 +337,65 @@ ShellRoot {
     if (first) { if (!want) { barCtl.command = [binDir + "/snapdock-bar", "restore"]; barCtl.running = true }; return }   // at login only give back a stock bar a crash may have left hidden; never install or remove a bar by itself   // bar off at login: give back a stock bar a crash or a power cut may have left hidden (only ever undoes what SnapDock itself hid)
     // The SnapDock top bar IS the SnapDock Bar plugin inside Omarchy's shell (one bar, all your plugins). The switch installs / removes it; the old separate bar program is never started.
     log("top bar: " + (want ? "use SnapDock Bar" : "back to Omarchy's bar"))
-    barCtl.command = [binDir + "/snapdock", "omarchy-bar", want ? "ensure" : "ensure-off"]
-    barCtl.running = true
+    barRun([want ? "ensure" : "ensure-off"], want ? "Switching to SnapDock Bar ..." : "Going back to Omarchy's bar ...")
   }
+  // ---- SnapDock's own update (top of Settings). NEVER automatic: nothing is fetched until you press "Check for update". The check reads ONE small data file
+  // (newest version + sha256, 4 KiB at most; data only). "Update now" opens a VISIBLE terminal that shows every step, checks the sha256 before anything is
+  // installed, and lets pacman ask for YOUR password; then the dock restarts itself. Fixed commands only: `sd-update status|check|term`.
+  property string updCurrent: ""
+  property string updState: "idle"        // idle | checking | uptodate | newer | error | opened
+  property string updLatest: ""
+  property string updMsg: ""
+  function updRefresh() { if (!updStatusP.running) updStatusP.running = true }
+  function updCheck() { if (updCheckP.running) return; updState = "checking"; updMsg = ""; updCheckP.running = true }
+  function updRun() { if (updTermP.running) return; updTermP.running = true }
+  Process { id: updStatusP; command: [binDir + "/sd-update", "status"]
+    stdout: StdioCollector { onStreamFinished: { var t = String(text).trim(); if (/^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}-[0-9]{1,4}$/.test(t)) root.updCurrent = t; else root.updCurrent = "" } } }
+  Process { id: updCheckP; command: [binDir + "/sd-update", "check"]
+    stdout: StdioCollector { onStreamFinished: {
+      var d = null
+      try { d = JSON.parse(text) } catch (e) { d = null }
+      if (!d || d.ok !== true) { root.updState = "error"; root.updMsg = "Could not reach the update page."; return }
+      if (typeof d.latest === "string" && /^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}-[0-9]{1,4}$/.test(d.latest)) root.updLatest = d.latest
+      root.updState = d.newer === true ? "newer" : "uptodate"
+    } } }
+  Process { id: updTermP; command: [binDir + "/sd-update", "term"]
+    stdout: StdioCollector { onStreamFinished: { if (String(text).trim() === "opened") root.updState = "opened"; else { root.updState = "error"; root.updMsg = "Could not open a terminal window." } } }
+    onExited: function(c) { if (c !== 0) { root.updState = "error"; root.updMsg = "Could not open a terminal window." } } }
+  // ---- the top bar controls in Settings: every press shows what is happening and then the real result (or the real error), and the state shown is READ BACK
+  // from Omarchy's shell (is the bar plugin really loaded?), never just what a switch says. All commands are fixed: `snapdock omarchy-bar <word>`.
+  property var barInfo: null
+  property bool barBusy: false
+  property string barMsg: ""
+  property bool barMsgOk: true
+  function refreshBarState() { if (!barStateP.running) barStateP.running = true }
+  function barRun(args, doing) {
+    if (barOp.running) return false
+    barBusy = true; barMsg = doing; barMsgOk = true
+    barOp.command = [binDir + "/snapdock", "omarchy-bar"].concat(args)
+    barOp.running = true
+    return true
+  }
+  function barUse() { return barRun(["install"], "Switching to SnapDock Bar ... a few seconds, your bar may blink once") }
+  function barBack() { return barRun(["remove"], "Going back to Omarchy's built-in bar ...") }
+  Process { id: barStateP; command: [binDir + "/snapdock", "omarchy-bar", "state"]
+    stdout: StdioCollector { onStreamFinished: { try { var d = JSON.parse(text); if (d && typeof d === "object") root.barInfo = d } catch (e) {} } } }
+  Process { id: barOp
+    property int code: 0
+    stdout: StdioCollector { id: barOut }
+    stderr: StdioCollector { id: barErr }
+    onExited: function(c) { code = c; barDone.restart() } }
+  Timer { id: barDone; interval: 350
+    onTriggered: {
+      var lastLine = function(t) { var a = String(t || "").split("\n").map(function(x) { return x.trim() }).filter(function(x) { return x.length > 0 }); return a.length ? a[a.length - 1] : "" }
+      var ok = barOp.code === 0
+      var line = ok ? (String(barOut.text || "").split("\n").map(function(x) { return x.trim() }).filter(function(x) { return x.length > 0 })[0] || "Done.") : (lastLine(barErr.text) || lastLine(barOut.text) || ("it failed (code " + barOp.code + ")"))
+      root.barBusy = false; root.barMsgOk = ok
+      root.barMsg = (ok ? "" : "Could not do it: ") + line.substring(0, 320)
+      root.log("top bar: " + (ok ? "ok: " : "FAILED: ") + root.barMsg)
+      root.sayToast(root.barMsg)
+      root.refreshBarState()
+    } }
   // Omarchy's own app dock: turned off with Omarchy's own setting (`snapdock omarchy-dock hide`) while "Hide the Omarchy dock" is on, and given back when it is
   // switched off or when the dock service stops (the unit's ExecStopPost runs `snapdock omarchy-dock show`). Fixed commands only.
   property int omarchyDockState: -1
@@ -697,9 +753,7 @@ ShellRoot {
   // a click on one of the three bar looks in Settings. A look is only visible while the SnapDock bar is on, so choosing one also switches the bar on.
   function pickBarLook(v) {
     // SnapDock Bar is the bar: choosing a look saves it and makes the bar wear it now (a few seconds; Omarchy reloads the bar plugin)
-    sayToast("SnapDock Bar, look " + String(v).toUpperCase() + " ...")
-    barCtl.command = [binDir + "/snapdock", "omarchy-bar", "look", String(v) === "b" || String(v) === "c" ? String(v) : "a"]
-    barCtl.running = true
+    barRun(["look", String(v) === "b" || String(v) === "c" ? String(v) : "a"], "Look " + String(v).toUpperCase() + " ... a few seconds, your bar may blink once")
   }
   function closeToolMenu() { toolMenuFor = ""; toolMenuEntries = [] }
   function openIn(id, screenName) { return function() { toggleCard(id, screenName) } }
