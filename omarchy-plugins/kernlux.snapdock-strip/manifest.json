@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "id": "kernlux.snapdock-strip",
+  "name": "SnapDock Strip",
+  "version": "0.1.0",
+  "author": "Kernlux Development Labs",
+  "license": "MIT",
+  "description": "The SnapDock label, your pinned apps and your dock tools (AI fuel gauge, calendar, calculator, ...) on the Omarchy bar. Choose them in SnapDock Settings > Top bar.",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": { "displayName": "SnapDock Strip", "description": "SnapDock label, pinned apps and dock tools", "category": "Tools", "allowMultiple": false, "defaultSection": "left" }
+}

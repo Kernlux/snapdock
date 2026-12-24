@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+# test hooks are inert in an installed copy: this tool reads no environment variable that changes what it does
+"""sd-update: update SnapDock itself. Nothing here runs by itself: every command below is started by YOUR click or YOUR typing.
+
+  sd-update status   print the installed version (no network)
+  sd-update check    ONE small download over https (the newest version number and its sha256, 4 KiB at most) and a comparison. Data only, never code.
+  sd-update term     open a VISIBLE terminal window that runs `sd-update run` (in its own systemd unit, so restarting the dock cannot close it)
+  sd-update run      (inside that window) show the newest version, wait for Enter, download the package, check its sha256 BEFORE anything is
+                     installed, show what is inside, then run `sudo pacman -U` so YOU type your password, then restart the dock.
+
+Safety: fixed addresses (nothing from the data file becomes part of an address or a command except a version number that must look like 4.0.0-65);
+no shell; no root of its own; no package install script is accepted (the package must say "Install Script : No"); the download goes to a private folder
+that is removed afterwards. The sha256 comes from the same project page as the package: it catches a damaged or swapped download, it does not
+replace trust in that page.
+"""
+import hashlib, json, os, re, shutil, subprocess, sys, tempfile, time, urllib.request
+
+BASE = "https://codeberg.org/kernlux/snapdock"
+LATEST = BASE + "/raw/branch/main/LATEST.json"
+PKG = BASE + "/releases/download/v%s/snapdock-%s-any.pkg.tar.zst"
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+VER_RX = re.compile(r"^(\d{1,3})\.(\d{1,3})\.(\d{1,3})-(\d{1,4})$")
+SHA_RX = re.compile(r"^[0-9a-f]{64}$")
+MAX_DATA = 4096
+MAX_PKG = 120 * 1024 * 1024
+
+
+def current():
+    try:
+        v = open(os.path.join(HERE, "VERSION"), encoding="utf-8").read(64).strip().split()[0]
+    except Exception:
+        return None
+    return v if VER_RX.match(v) else None
+
+
+def key(v):
+    m = VER_RX.match(v or "")
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def url_ok(u):
+    return u.startswith("https://") or u.startswith("http://127.0.0.1")
+
+
+def fetch_latest():
+    if not url_ok(LATEST):
+        raise RuntimeError("bad address")
+    req = urllib.request.Request(LATEST, headers={"User-Agent": "snapdock-update/1"})
+    with urllib.request.urlopen(req, timeout=8) as r:
+        raw = r.read(MAX_DATA + 1)
+    if len(raw) > MAX_DATA:
+        raise RuntimeError("the update page answered with too much data")
+    d = json.loads(raw.decode("utf-8"))
+    if not isinstance(d, dict):
+        raise RuntimeError("the update page is not what was expected")
+    ver, sha = d.get("version"), d.get("sha256")
+    if not isinstance(ver, str) or not VER_RX.match(ver) or not isinstance(sha, str) or not SHA_RX.match(sha):
+        raise RuntimeError("the update page has an unexpected version or checksum")
+    return ver, sha
+
+
+def cmd_status():
+    print(current() or "unknown")
+    return 0
+
+
+def cmd_check():
+    cur = current()
+    try:
+        ver, sha = fetch_latest()
+    except Exception as e:
+        print(json.dumps({"ok": False, "current": cur, "error": str(e)[:160]}))
+        return 0
+    newer = bool(cur) and key(ver) > key(cur)
+    print(json.dumps({"ok": True, "current": cur, "latest": ver, "sha": sha, "newer": newer}))
+    return 0
+
+
+def cmd_term():
+    env = {"XDG_RUNTIME_DIR": os.environ.get("XDG_RUNTIME_DIR", ""), "WAYLAND_DISPLAY": os.environ.get("WAYLAND_DISPLAY", ""),
+           "HYPRLAND_INSTANCE_SIGNATURE": os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", ""), "DISPLAY": os.environ.get("DISPLAY", "")}
+    me = os.path.abspath(__file__)
+    term = shutil.which("xdg-terminal-exec") or shutil.which("foot")
+    if not term:
+        print("no terminal program found (xdg-terminal-exec or foot)", file=sys.stderr)
+        return 3
+    unit = "snapdock-update-%d" % int(time.time())
+    cmd = ["systemd-run", "--user", "--collect", "--unit=" + unit]
+    for k, v in env.items():
+        if v:
+            cmd.append("--setenv=%s=%s" % (k, v))
+    cmd += [term, "python3", me, "run"] if os.path.basename(term) == "xdg-terminal-exec" else [term, "-T", "Update SnapDock", "python3", me, "run"]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+    if r.returncode != 0:
+        print((r.stderr or "could not open a terminal").strip()[:200], file=sys.stderr)
+        return 3
+    print("opened")
+    return 0
+
+
+def say(s=""):
+    print(s, flush=True)
+
+
+def cmd_run():
+    say("SnapDock update")
+    say("---------------")
+    cur = current()
+    say("Installed now : %s" % (cur or "unknown"))
+    try:
+        ver, sha = fetch_latest()
+    except Exception as e:
+        say("Could not read the update page: %s" % e)
+        input("Press Enter to close. ")
+        return 1
+    say("Newest        : %s" % ver)
+    say("sha256        : %s" % sha)
+    if cur and key(ver) <= key(cur):
+        say("You already have the newest version.")
+        input("Press Enter to close. ")
+        return 0
+    say("")
+    say("What happens next, step by step:")
+    say("  1. the package is downloaded from %s" % (PKG % (ver, ver)))
+    say("  2. its sha256 is checked; if it does not match, nothing is installed")
+    say("  3. its description is shown; a package with an install script is refused")
+    say("  4. `sudo pacman -U` asks for YOUR password and installs it")
+    say("  5. the dock restarts itself so the new version is the one running")
+    say("")
+    try:
+        input("Press Enter to start, or close this window to cancel. ")
+    except (EOFError, KeyboardInterrupt):
+        say("Cancelled. Nothing was changed.")
+        return 1
+    tmp = tempfile.mkdtemp(prefix="snapdock-update-")
+    os.chmod(tmp, 0o700)
+    fn = os.path.join(tmp, "snapdock-%s-any.pkg.tar.zst" % ver)
+    try:
+        u = PKG % (ver, ver)
+        if not url_ok(u):
+            raise RuntimeError("bad address")
+        say("Downloading ...")
+        h = hashlib.sha256(); n = 0
+        with urllib.request.urlopen(urllib.request.Request(u, headers={"User-Agent": "snapdock-update/1"}), timeout=60) as r, open(fn, "wb") as f:
+            while True:
+                b = r.read(65536)
+                if not b:
+                    break
+                n += len(b)
+                if n > MAX_PKG:
+                    raise RuntimeError("the download is larger than expected")
+                h.update(b); f.write(b)
+        say("Downloaded %.1f MB." % (n / 1048576.0))
+        if h.hexdigest() != sha:
+            say("CHECKSUM DOES NOT MATCH. Nothing was installed.")
+            say("  expected %s" % sha)
+            say("  got      %s" % h.hexdigest())
+            return 2
+        say("Checksum matches.")
+        info = subprocess.run(["/usr/bin/pacman", "-Qip", fn], capture_output=True, text=True, timeout=30)
+        say(info.stdout.strip())
+        if not re.search(r"^Install Script\s*:\s*No\s*$", info.stdout, re.M):
+            say("This package has an install script. SnapDock packages never do. Nothing was installed.")
+            return 2
+        say("")
+        say("Installing. pacman asks for your password:")
+        rc = subprocess.run(["/usr/bin/sudo", "/usr/bin/pacman", "-U", fn]).returncode
+        if rc != 0:
+            say("The install did not finish (code %d). SnapDock was not changed." % rc)
+            return rc
+        say("")
+        say("Installed. Restarting SnapDock now (the old version stays in memory until it restarts) ...")
+        subprocess.run(["/usr/bin/systemctl", "--user", "restart", "snapdock.service"], timeout=30)
+        say("Done: SnapDock %s is running." % ver)
+        return 0
+    except Exception as e:
+        say("Stopped: %s" % e)
+        return 1
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+        try:
+            input("Press Enter to close. ")
+        except (EOFError, KeyboardInterrupt):
+            pass
+
+
+def main():
+    c = sys.argv[1] if len(sys.argv) > 1 else ""
+    f = {"status": cmd_status, "check": cmd_check, "term": cmd_term, "run": cmd_run}.get(c)
+    if not f or len(sys.argv) != 2:
+        print("usage: sd-update status|check|term|run", file=sys.stderr)
+        return 64
+    return f()
+
+
+sys.exit(main())

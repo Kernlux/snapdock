@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "id": "kernlux.snapdock-face",
+  "name": "SnapDock Clock Face",
+  "version": "0.1.0",
+  "author": "Kernlux Development Labs",
+  "license": "MIT",
+  "description": "A small SnapDock clock face (the one you chose in SnapDock Settings > Clock) for the Omarchy bar. A click opens the SnapDock clock card.",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": { "displayName": "SnapDock Clock Face", "description": "A small clock face in your SnapDock style", "category": "Time", "allowMultiple": false, "defaultSection": "center" }
+}

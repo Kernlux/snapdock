@@ -1,7 +1,7 @@
 # Maintainer: Omarchy Development Labs
 pkgname=snapdock
 pkgver=4.0.0
-pkgrel=63
+pkgrel=66
 pkgdesc="SnapDock 4.0 - stable, event-driven Quickshell dock for Omarchy: snap layouts on every monitor, cards, search, Share mouse & keyboard"
 arch=(any)
 license=('LicenseRef-Snapdock')

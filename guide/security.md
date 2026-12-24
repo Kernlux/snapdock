@@ -7,7 +7,7 @@ summary: What SnapDock never does, and exactly when something leaves your comput
 # Security and privacy
 
 ## What SnapDock never does
-- It runs as you. It never uses **root**, and never runs `sudo`; commands that need it are printed for you to run.
+- It runs as you. It never uses **root** by itself. The one exception is the update window you open yourself (Settings, top row: "Update now"): it shows every step in a visible terminal, checks the download's sha256 before anything is installed, and then `sudo pacman -U` asks for YOUR password. Nothing is checked or downloaded until you press the button. Commands for anything else that needs root are printed for you to run.
 - It has **no hooks**: no install or removal scripts that run by themselves.
 - It never installs software in the background.
 - It never downloads and runs code. The one download, the voice model, is data, checked first.
