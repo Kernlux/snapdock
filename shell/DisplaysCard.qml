@@ -11,7 +11,7 @@ import Quickshell
 Card {
   id: dc
   required property var root
-  title: "Displays"; cw: 580; ch: Math.min(860, (Where.screen() ? Where.screen().height : 800) - 100)
+  title: Tr.t("Displays"); cw: 580; ch: Math.min(860, (Where.screen() ? Where.screen().height : 800) - 100)
 
   property var mons: []
   property string sel: ""                    // the screen whose tab is open
@@ -117,8 +117,29 @@ Card {
     }
     return { x: Math.round(bx), y: Math.round(by) }
   }
+  // ---- one click for the common case: portrait + landscape + portrait. The MIDDLE screen is the one in the middle left-to-right (with two screens, the bigger
+  // one); the others line up with it. Only the draft changes (the map shows it at once); nothing touches the screens until "Apply layout". ----
+  function middleScreen() {
+    if (mons.length < 2) return null
+    var arr = mons.slice().sort(function(a, b) { return posOf(a).x - posOf(b).x })
+    if (arr.length === 2) { var a0 = logical(arr[0]), b0 = logical(arr[1]); return (a0.w * a0.h >= b0.w * b0.h) ? arr[0] : arr[1] }
+    return arr[Math.floor((arr.length - 1) / 2)]
+  }
+  function alignSides(kind) {                // kind: "middles" | "tops" | "bottoms"
+    var mid = middleScreen(); if (!mid || pend || busy) return      // not tied to the picked screen: only the side screens move
+    var b = logical(mid), q = posOf(mid), d = {}
+    for (var k in draft) d[k] = draft[k]
+    for (var i = 0; i < mons.length; i++) {
+      var o = mons[i]; if (o.name === mid.name) continue
+      var a = logical(o), p = posOf(o), y = kind === "middles" ? q.y + (b.h - a.h) / 2 : (kind === "tops" ? q.y : q.y + b.h - a.h)
+      d[o.name] = { x: p.x, y: Math.round(y) }
+    }
+    draft = d
+    say(kind === "middles" ? "Preview: the side screens are centred on " + mid.name + ". Press Apply layout to use it."
+         : kind === "tops" ? "Preview: all tops line up with " + mid.name + ". Press Apply layout to use it." : "Preview: all bottoms line up with " + mid.name + ". Press Apply layout to use it.", false)
+  }
   function applyLayout() {
-    if (lock || !dirty) return
+    if (pend || busy || !dirty) return        // a screen with a custom mode from your own config is refused by sd-displays one by one; the others still move
     var q = []
     for (var i = 0; i < mons.length; i++) { var d = draft[mons[i].name]; if (d && (d.x !== mons[i].x || d.y !== mons[i].y)) q.push({ name: mons[i].name, x: d.x, y: d.y }) }
     queue = q; done = []; say("Applying the layout…", false); stepQueue()
@@ -141,7 +162,7 @@ Card {
     var it = undoQ[0], p = it.previous; ap.kind = "undo"; ap.target = it.name
     if (!ap.run(["sd-displays", "apply", it.name, "mode=" + p.mode, "pos=" + p.pos, "scale=" + p.scale, "transform=" + p.transform, "mirror=" + p.mirror])) nextT.restart()
   }
-  function keep() { pend = null; keepT.stop(); draft = ({}); say("Kept.", false); lst.run(["sd-displays", "list"]) }
+  function keep() { pend = null; keepT.stop(); draft = ({}); say("Kept.", false); lst.run(["sd-displays", "list"]); sv.run(["sd-displays", "save"]) }   // Keep also remembers it, for exactly this set of screens
   Timer { id: nextT; interval: 150; onTriggered: { if (dc.undoQ.length) dc.stepUndo(); else dc.stepQueue() } }
 
   Cmd { id: lst; root: dc.root; tag: "displays-list"
@@ -206,17 +227,17 @@ Card {
       id: col
       width: parent.width - 8; spacing: 8
       Text { visible: dc.mons.length === 0; width: parent.width; wrapMode: Text.Wrap; color: dc.msgBad ? "#ffb4a8" : "#99ffffff"; font.pixelSize: 12
-        text: dc.msg !== "" ? dc.msg : "Looking for your screens…" }
+        text: dc.msg !== "" ? dc.msg : Tr.t("Looking for your screens…") }
 
       // one tab per screen + Identify
       Flow { width: parent.width; spacing: 6; visible: dc.mons.length > 0
         Repeater { model: dc.mons
           delegate: Chip { required property var modelData; dim: !!dc.pend; maxW: 250; label: modelData.name + (modelData.desc && modelData.desc !== modelData.name ? "  ·  " + modelData.desc : ""); on: dc.cur && dc.cur.name === modelData.name; onClicked: dc.sel = modelData.name } }
-        Chip { label: "◎  Identify"; onClicked: { dc.root.identifyOn = true; idT.restart() } }
+        Chip { label: Tr.t("◎  Identify"); onClicked: { dc.root.identifyOn = true; idT.restart() } }
       }
 
       // ---------------- the layout map ----------------
-      Head { visible: dc.mons.length > 0; text: "Layout: drag a screen anywhere, up or down as well as sideways" }
+      Head { visible: dc.mons.length > 0; text: Tr.t("Layout: drag a screen anywhere, up or down as well as sideways") }
       Item {
         id: map
         visible: dc.mons.length > 0
@@ -291,12 +312,26 @@ Card {
       Text { visible: !!dc.cur; width: parent.width; wrapMode: Text.Wrap; color: "#9be7ff"; font.pixelSize: 12
         text: dc.cur ? ("Picked: " + dc.numOf(dc.cur.name) + " · " + dc.cur.name + " · " + dc.logical(dc.cur).w + " × " + dc.logical(dc.cur).h + (dc.logical(dc.cur).h > dc.logical(dc.cur).w ? " (portrait)" : " (landscape)") + " · at x " + dc.curPos.x + ", y " + dc.curPos.y + (dc.dirty ? "   (not applied yet)" : "")) : "" }
       Text { visible: dc.mons.length > 1; width: parent.width; wrapMode: Text.Wrap; color: "#88ffffff"; font.pixelSize: 11
-        text: "Click a screen to pick it, drag it (it snaps to the edges and middles of the others), or use the arrow keys (Shift = bigger steps). Nothing changes on your screens until you press Apply layout." }
+        text: Tr.t("Click a screen to pick it, drag it (it snaps to the edges and middles of the others), or use the arrow keys (Shift = bigger steps). Nothing changes on your screens until you press Apply layout.") }
+
+      // one click: line the other screens up with the middle one (a preview first, then Apply layout)
+      Column { width: parent.width; spacing: 6; visible: dc.mons.length > 1
+        Head { text: Tr.t("Quick align (shows a preview first)") }
+        Flow { width: parent.width; spacing: 6
+          Chip { label: Tr.t("↕ Centre the side screens on the middle screen"); dim: !!dc.pend || dc.busy; onClicked: dc.alignSides("middles") }
+          Chip { label: Tr.t("⤒ Line up all tops"); dim: !!dc.pend || dc.busy; onClicked: dc.alignSides("tops") }
+          Chip { label: Tr.t("⤓ Line up all bottoms"); dim: !!dc.pend || dc.busy; onClicked: dc.alignSides("bottoms") } }
+        Row { spacing: 8; topPadding: 4; visible: dc.dirty
+          Chip { label: Tr.t("Apply layout"); on: true; dim: !!dc.pend || dc.busy; onClicked: dc.applyLayout() }
+          Chip { label: Tr.t("Reset"); dim: !!dc.pend || dc.busy; onClicked: dc.resetDraft() }
+          Text { height: 28; verticalAlignment: Text.AlignVCenter; color: "#ffcf8a"; font.pixelSize: 12; text: Tr.t("Not applied yet") } }
+        Text { width: parent.width; wrapMode: Text.Wrap; color: "#88ffffff"; font.pixelSize: 11; text: Tr.t("To make the mouse cross on one line, centre them, then pick the screen that sits a little too high and press its +10 under Up–down (y) until it feels right.") }
+      }
 
       // exact numbers + nudge
       Column { width: parent.width; spacing: 6; visible: !!dc.cur
         Row { spacing: 5
-          Text { height: 28; width: 74; verticalAlignment: Text.AlignVCenter; color: "#fff"; font.pixelSize: 12; font.bold: true; text: "Left–right (x)" }
+          Text { height: 28; width: 74; verticalAlignment: Text.AlignVCenter; color: "#fff"; font.pixelSize: 12; font.bold: true; text: Tr.t("Left–right (x)") }
           Chip { label: "−100"; dim: dc.lock; onClicked: dc.nudge(-100, 0) }
           Chip { label: "−10"; dim: dc.lock; onClicked: dc.nudge(-10, 0) }
           Rectangle { width: 76; height: 28; radius: 8; color: "#0f1118"; border.color: xin.activeFocus ? "#4CC2FF" : "#33ffffff"
@@ -306,7 +341,7 @@ Card {
           Chip { label: "+10"; dim: dc.lock; onClicked: dc.nudge(10, 0) }
           Chip { label: "+100"; dim: dc.lock; onClicked: dc.nudge(100, 0) } }
         Row { spacing: 5
-          Text { height: 28; width: 74; verticalAlignment: Text.AlignVCenter; color: "#fff"; font.pixelSize: 12; font.bold: true; text: "Up–down (y)" }
+          Text { height: 28; width: 74; verticalAlignment: Text.AlignVCenter; color: "#fff"; font.pixelSize: 12; font.bold: true; text: Tr.t("Up–down (y)") }
           Chip { label: "−100"; dim: dc.lock; onClicked: dc.nudge(0, -100) }
           Chip { label: "−10"; dim: dc.lock; onClicked: dc.nudge(0, -10) }
           Rectangle { width: 76; height: 28; radius: 8; color: "#0f1118"; border.color: yin.activeFocus ? "#4CC2FF" : "#33ffffff"
@@ -315,81 +350,76 @@ Card {
               text: String(dc.curPos.y); onEditingFinished: { var v = parseInt(text); if (!isNaN(v)) dc.setCoord("y", Math.max(-32000, Math.min(32000, v))); else text = String(dc.curPos.y) } } }
           Chip { label: "+10"; dim: dc.lock; onClicked: dc.nudge(0, 10) }
           Chip { label: "+100"; dim: dc.lock; onClicked: dc.nudge(0, 100) } }
-        Text { color: "#88ffffff"; font.pixelSize: 11; text: "Up is smaller y. A screen can sit above or below the top line of its neighbours (negative numbers are fine)." }
+        Text { color: "#88ffffff"; font.pixelSize: 11; text: Tr.t("Up is smaller y. A screen can sit above or below the top line of its neighbours (negative numbers are fine).") }
 
         // line up with a neighbour
         Row { spacing: 6; visible: dc.mons.length > 1
-          Text { height: 28; verticalAlignment: Text.AlignVCenter; color: "#fff"; font.pixelSize: 12; font.bold: true; text: "Line up with" }
+          Text { height: 28; verticalAlignment: Text.AlignVCenter; color: "#fff"; font.pixelSize: 12; font.bold: true; text: Tr.t("Line up with") }
           Repeater { model: dc.mons.filter(function(m) { return dc.cur && m.name !== dc.cur.name })
             delegate: Chip { required property var modelData; label: modelData.name; on: dc.refScreen() && dc.refScreen().name === modelData.name; dim: dc.lock; onClicked: dc.refName = modelData.name } } }
         Flow { width: parent.width; spacing: 6; visible: dc.mons.length > 1
-          Chip { label: "⤒ tops";    dim: dc.lock; onClicked: dc.align("tops") }
-          Chip { label: "↕ middles"; dim: dc.lock; onClicked: dc.align("middles") }
-          Chip { label: "⤓ bottoms"; dim: dc.lock; onClicked: dc.align("bottoms") }
-          Chip { label: "⇤ left edges"; dim: dc.lock; onClicked: dc.align("lefts") }
-          Chip { label: "↔ centres";   dim: dc.lock; onClicked: dc.align("centres") }
-          Chip { label: "⇥ right edges"; dim: dc.lock; onClicked: dc.align("rights") } }
+          Chip { label: Tr.t("⤒ tops");    dim: dc.lock; onClicked: dc.align("tops") }
+          Chip { label: Tr.t("↕ middles"); dim: dc.lock; onClicked: dc.align("middles") }
+          Chip { label: Tr.t("⤓ bottoms"); dim: dc.lock; onClicked: dc.align("bottoms") }
+          Chip { label: Tr.t("⇤ left edges"); dim: dc.lock; onClicked: dc.align("lefts") }
+          Chip { label: Tr.t("↔ centres");   dim: dc.lock; onClicked: dc.align("centres") }
+          Chip { label: Tr.t("⇥ right edges"); dim: dc.lock; onClicked: dc.align("rights") } }
         Repeater { model: dc.mons.filter(function(m) { return dc.cur && m.name !== dc.cur.name })
           delegate: Column { required property var modelData; width: col.width; spacing: 4; visible: dc.curMirror === "none"
             property string other: modelData.name
-            Text { textFormat: Text.PlainText; color: "#b0ffffff"; font.pixelSize: 12; text: "Next to " + modelData.name }
+            Text { textFormat: Text.PlainText; color: "#b0ffffff"; font.pixelSize: 12; text: Tr.t("Next to ") + modelData.name }
             Flow { width: parent.width; spacing: 6
               Repeater { model: [ { v: "left", t: "◀ left of it" }, { v: "right", t: "right of it ▶" }, { v: "above", t: "▲ above it" }, { v: "below", t: "▼ below it" } ]
                 delegate: Chip { required property var modelData; property string o2: parent.parent.parent.other
                   label: modelData.t; on: dc.relTo(o2) === modelData.v; dim: dc.lock; onClicked: dc.arrange(modelData.v, o2) } } } } }
 
-        // apply / reset the draft
-        Row { spacing: 8; topPadding: 4; visible: dc.dirty
-          Chip { label: "Apply layout"; on: true; dim: dc.lock; onClicked: dc.applyLayout() }
-          Chip { label: "Reset"; dim: dc.lock; onClicked: dc.resetDraft() }
-          Text { height: 28; verticalAlignment: Text.AlignVCenter; color: "#ffcf8a"; font.pixelSize: 12; text: "Not applied yet" } }
       }
 
       Item { width: 1; height: 1; visible: !!dc.cur && dc.cur.custom === true }
       Text { visible: !!dc.cur && dc.cur.custom === true; width: parent.width; wrapMode: Text.Wrap; color: "#ffcf8a"; font.pixelSize: 12
-        text: "This screen runs a custom mode that is set in your own Hyprland config. SnapDock leaves it exactly as it is, so nothing here is switchable. (Changing it means editing that config yourself.)" }
+        text: Tr.t("This screen runs a custom mode that is set in your own Hyprland config. SnapDock leaves it exactly as it is, so nothing here is switchable. (Changing it means editing that config yourself.)") }
 
       Column { width: parent.width; spacing: 6; visible: !!dc.cur
         Text { color: "#b0ffffff"; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap
           text: dc.cur ? ("Now: " + dc.cur.w + " × " + dc.cur.h + " at " + dc.fmtHz(dc.cur.hz) + "   ·   scale " + dc.cur.scale + "   ·   rotated " + (dc.cur.transform % 4) * 90 + "°" + (dc.cur.mirror !== "none" ? "   ·   mirrors " + dc.cur.mirror : "") + "   ·   at " + dc.cur.x + ", " + dc.cur.y) : "" }
 
-        Head { text: "Resolution" }
-        Text { visible: dc.cur && dc.cur.modes.length === 0; width: parent.width; wrapMode: Text.Wrap; color: "#99ffffff"; font.pixelSize: 11; text: "This screen does not list other sizes (a virtual screen), so only its current size is available." }
+        Head { text: Tr.t("Resolution") }
+        Text { visible: dc.cur && dc.cur.modes.length === 0; width: parent.width; wrapMode: Text.Wrap; color: "#99ffffff"; font.pixelSize: 11; text: Tr.t("This screen does not list other sizes (a virtual screen), so only its current size is available.") }
         Flow { width: parent.width; spacing: 6
           Repeater { model: dc.cur ? dc.cur.modes : []
             delegate: Chip { required property var modelData; label: modelData.w + " × " + modelData.h; on: dc.curW === modelData.w && dc.curH === modelData.h
               dim: dc.lock; onClicked: dc.pickRes(modelData.w, modelData.h) } } }
 
-        Head { text: "Refresh rate" }
+        Head { text: Tr.t("Refresh rate") }
         Flow { width: parent.width; spacing: 6
           Repeater { model: dc.cur ? dc.ratesFor(dc.cur, dc.cur.w, dc.cur.h) : []
             delegate: Chip { required property var modelData; label: dc.fmtHz(modelData); on: Math.abs(dc.curHz - modelData) < 0.06
               dim: dc.lock; onClicked: dc.change(["mode=" + dc.modeStr(dc.cur.w, dc.cur.h, modelData)]) } } }
 
-        Head { text: "Rotation" }
+        Head { text: Tr.t("Rotation") }
         Flow { width: parent.width; spacing: 6
           Repeater { model: dc.rotations
             delegate: Chip { required property var modelData; label: modelData.t; on: dc.curRot === modelData.v
               dim: dc.lock; onClicked: dc.change(["transform=" + modelData.v]) } } }
 
-        Head { text: "Scale" }
+        Head { text: Tr.t("Scale") }
         Flow { width: parent.width; spacing: 6
           Repeater { model: dc.scales
             delegate: Chip { required property var modelData; label: Math.round(modelData * 100) + "%"; on: Math.abs(dc.curScale - modelData) < 0.06
               dim: dc.lock; onClicked: dc.change(["scale=" + modelData]) } } }
 
-        Head { visible: dc.mons.length > 1; text: "Mirror" }
+        Head { visible: dc.mons.length > 1; text: Tr.t("Mirror") }
         Flow { visible: dc.mons.length > 1; width: parent.width; spacing: 6
-          Chip { label: "Not mirrored"; on: dc.cur && dc.cur.mirror === "none"; dim: dc.lock; onClicked: dc.change(["mirror=none"]) }
+          Chip { label: Tr.t("Not mirrored"); on: dc.cur && dc.cur.mirror === "none"; dim: dc.lock; onClicked: dc.change(["mirror=none"]) }
           Repeater { model: dc.mons.filter(function(m) { return dc.cur && m.name !== dc.cur.name })
-            delegate: Chip { required property var modelData; label: "Show " + modelData.name; on: dc.curMirror === modelData.name
+            delegate: Chip { required property var modelData; label: Tr.t("Show ") + modelData.name; on: dc.curMirror === modelData.name
               dim: dc.lock; onClicked: dc.change(["mirror=" + modelData.name]) } } }
 
         Row { spacing: 6; topPadding: 8
-          Chip { label: "Remember this layout"; on: dc.remembered; dim: dc.dirty; onClicked: { sv.run(["sd-displays", "save"]) } }
+          Chip { label: Tr.t("Remember this layout"); on: dc.remembered; dim: dc.dirty; onClicked: { sv.run(["sd-displays", "save"]) } }
         }
         Text { width: parent.width; wrapMode: Text.Wrap; color: "#88ffffff"; font.pixelSize: 11
-          text: "Remembering keeps every screen's size, rotation, scale and place (including its up-down offset) by the screen itself, not by the order they were plugged in, and puts them back if they drift. Apply your layout first, then remember it." }
+          text: Tr.t("Remembering keeps every screen's size, rotation, scale and place (including its up-down offset) by the screen itself, not by the order they were plugged in, and puts them back if they drift. Apply your layout first, then remember it.") }
       }
       Text { visible: dc.mons.length > 0 && dc.msg !== ""; width: parent.width; wrapMode: Text.Wrap; color: dc.msgBad ? "#ffb4a8" : "#9be7a8"; font.pixelSize: 12; text: dc.msg }
     }
@@ -402,10 +432,10 @@ Card {
     visible: !!dc.pend
     anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
     height: 56; radius: 12; color: "#262b3b"; border.color: "#cc4CC2FF"
-    Text { x: 14; anchors.verticalCenter: parent.verticalCenter; color: "#fff"; font.pixelSize: 13; text: "Keep these settings?  Going back in " + dc.keepLeft + " s" }
+    Text { x: 14; anchors.verticalCenter: parent.verticalCenter; color: "#fff"; font.pixelSize: 13; text: Tr.t("Keep these settings?  Going back in ") + dc.keepLeft + " s" }
     Row { anchors { right: parent.right; rightMargin: 10; verticalCenter: parent.verticalCenter } spacing: 6
-      Chip { label: "Undo"; onClicked: dc.undo() }
-      Chip { label: "Keep"; on: true; onClicked: dc.keep() } }
+      Chip { label: Tr.t("Undo"); onClicked: dc.undo() }
+      Chip { label: Tr.t("Keep"); on: true; onClicked: dc.keep() } }
   }
 
   // QA hooks (the test suite drives the card without a mouse). The picture hook writes only /tmp/snapdock-qa-<name>.png (the dev PC's session is locked,
@@ -435,6 +465,7 @@ Card {
       var m = byName(a); if (!m) return "no screen"
       var d = b.split(","), p = posOf(m), s = snapped(a, p.x + parseInt(d[0]), p.y + parseInt(d[1]), 14 / Math.max(0.05, map.sc))
       sel = a; setDraft(a, s.x, s.y); return "ok" }
+    if (what === "alignsides") { alignSides(a); return "ok" }
     if (what === "apply") { applyLayout(); return "ok" }
     if (what === "reset") { resetDraft(); return "ok" }
     return "?"

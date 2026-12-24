@@ -140,9 +140,9 @@ PanelWindow {
     Row {
       anchors { right: parent.right; top: parent.top; margins: 8 }
       spacing: 4
-      MenuBtn { visible: card.cardId !== "" && !card.slim; sym: card.pinned ? "◉" : "○"; tip: card.pinned ? "unpin (opens above its icon again)" : "pin here (keeps this spot)"; onClicked: card.togglePin() }
-      MenuBtn { visible: !card.slim; sym: card.collapsed ? "▢" : "–"; tip: card.collapsed ? "open" : "minimise"; onClicked: card.collapsed = !card.collapsed }
-      MenuBtn { sym: "✕"; tip: "close"; onClicked: card.open = false }
+      MenuBtn { visible: card.cardId !== "" && !card.slim; sym: card.pinned ? "◉" : "○"; tip: card.pinned ? Tr.t("unpin (opens above its icon again)") : Tr.t("pin here (keeps this spot)"); onClicked: card.togglePin() }
+      MenuBtn { visible: !card.slim; sym: card.collapsed ? "▢" : "–"; tip: card.collapsed ? Tr.t("open") : Tr.t("minimise"); onClicked: card.collapsed = !card.collapsed }
+      MenuBtn { sym: "✕"; tip: Tr.t("close"); onClicked: card.open = false }
     }
     Item { id: body; x: 16; y: 48; width: parent.width - 32; height: parent.height - 64; visible: !card.collapsed; opacity: card.rowAmt(0) }
     CtxMenu { id: ctxm; anchors.fill: parent }   // right-click menu, drawn above everything in the card

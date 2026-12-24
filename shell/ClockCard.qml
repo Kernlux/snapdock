@@ -6,7 +6,7 @@ Card {
   id: cc
   required property var root
   readonly property var w: root.wid
-  title: "Clock"
+  title: Tr.t("Clock")
   cw: 400; ch: 520
   onOpenChanged: { w.clockCardOpen = open; if (open) { w.alarmList(); w.worldRefresh() } }
 
@@ -36,19 +36,19 @@ Card {
       visible: tabs.index === 1; anchors.centerIn: parent; spacing: 14
       Text { anchors.horizontalCenter: parent.horizontalCenter; text: cc.w.mmss(cc.w.timerSecs); color: "#ffffff"; font.pixelSize: 46; font.weight: Font.Light }
       Row { anchors.horizontalCenter: parent.horizontalCenter; spacing: 8
-        Pill { label: cc.w.timerRunning ? "Pause" : "Start"; accent: true; onClicked: cc.w.timerRunning = !cc.w.timerRunning }
-        Pill { label: "Reset"; onClicked: { cc.w.timerRunning = false; cc.w.timerSecs = 0 } } }
+        Pill { label: cc.w.timerRunning ? Tr.t("Pause") : Tr.t("Start"); accent: true; onClicked: cc.w.timerRunning = !cc.w.timerRunning }
+        Pill { label: Tr.t("Reset"); onClicked: { cc.w.timerRunning = false; cc.w.timerSecs = 0 } } }
     }
 
     // --- Countdown ---
     Column {
       visible: tabs.index === 2; anchors.centerIn: parent; spacing: 14
-      Text { anchors.horizontalCenter: parent.horizontalCenter; text: cc.w.cdDone ? "Time is up" : cc.w.mmss(cc.w.cdLeft); color: cc.w.cdDone ? "#ff8080" : "#ffffff"; font.pixelSize: 46; font.weight: Font.Light }
+      Text { anchors.horizontalCenter: parent.horizontalCenter; text: cc.w.cdDone ? Tr.t("Time is up") : cc.w.mmss(cc.w.cdLeft); color: cc.w.cdDone ? "#ff8080" : "#ffffff"; font.pixelSize: 46; font.weight: Font.Light }
       Row { anchors.horizontalCenter: parent.horizontalCenter; spacing: 6
         Repeater { model: [60, 300, 600, 900, 1800]; delegate: Pill { required property int modelData; label: (modelData / 60) + "m"; accent: cc.w.cdTotal === modelData; onClicked: cc.w.cdSet(modelData) } } }
       Row { anchors.horizontalCenter: parent.horizontalCenter; spacing: 8
-        Pill { label: cc.w.cdRunning ? "Pause" : "Start"; accent: true; onClicked: { if (cc.w.cdLeft <= 0) cc.w.cdSet(cc.w.cdTotal); cc.w.cdDone = false; cc.w.cdRunning = !cc.w.cdRunning } }
-        Pill { label: "Reset"; onClicked: cc.w.cdSet(cc.w.cdTotal) } }
+        Pill { label: cc.w.cdRunning ? Tr.t("Pause") : Tr.t("Start"); accent: true; onClicked: { if (cc.w.cdLeft <= 0) cc.w.cdSet(cc.w.cdTotal); cc.w.cdDone = false; cc.w.cdRunning = !cc.w.cdRunning } }
+        Pill { label: Tr.t("Reset"); onClicked: cc.w.cdSet(cc.w.cdTotal) } }
     }
 
     // --- Alarms ---
@@ -59,11 +59,11 @@ Card {
         Text { id: addTime; property int mins: 7 * 60 + 30; anchors.verticalCenter: parent.verticalCenter; width: 70; horizontalAlignment: Text.AlignHCenter
           text: cc.w.pad(Math.floor(mins / 60)) + ":" + cc.w.pad(mins % 60); color: "#ffffff"; font.pixelSize: 20 }
         Pill { label: "+"; onClicked: addTime.mins = (addTime.mins + 5) % 1440 }
-        Pill { label: "Add alarm"; accent: true; onClicked: cc.w.alarmDo(["add", addTime.text, "Alarm"]) }
+        Pill { label: Tr.t("Add alarm"); accent: true; onClicked: cc.w.alarmDo(["add", addTime.text, "Alarm"]) }
       }
       Column {
         anchors { top: addRow.bottom; topMargin: 10; left: parent.left; right: parent.right } spacing: 6
-        Text { visible: cc.w.alarms.length === 0; text: "No alarms"; color: "#88ffffff"; font.pixelSize: 12 }
+        Text { visible: cc.w.alarms.length === 0; text: Tr.t("No alarms"); color: "#88ffffff"; font.pixelSize: 12 }
         Repeater {
           model: cc.w.alarms
           delegate: Rectangle {
@@ -72,7 +72,7 @@ Card {
             Text { x: 10; anchors.verticalCenter: parent.verticalCenter; color: modelData.enabled ? "#ffffff" : "#77ffffff"; font.pixelSize: 14
               text: modelData.time + "  " + (modelData.label || "") + "  · " + modelData.days_text }
             Row { anchors.right: parent.right; anchors.rightMargin: 6; anchors.verticalCenter: parent.verticalCenter; spacing: 4
-              Pill { height: 24; label: modelData.ringing ? "Dismiss" : (modelData.enabled ? "On" : "Off"); accent: modelData.enabled
+              Pill { height: 24; label: modelData.ringing ? Tr.t("Dismiss") : (modelData.enabled ? "On" : Tr.t("Off")); accent: modelData.enabled
                 onClicked: modelData.ringing ? cc.w.alarmDo(["dismiss", modelData.id]) : cc.w.alarmDo([modelData.enabled ? "off" : "on", modelData.id]) }
               Pill { height: 24; label: "✕"; onClicked: cc.w.alarmDo(["rm", modelData.id]) } }
           }

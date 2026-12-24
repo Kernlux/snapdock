@@ -8,7 +8,7 @@ Card {
   id: wc
   required property var root
   readonly property var w: root.wid
-  title: "Weather"
+  title: Tr.t("Weather")
   cw: 460; ch: 560
   mini: Text { textFormat: Text.PlainText; anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; color: "#ffffff"; font.pixelSize: 13; font.weight: Font.DemiBold; text: wc.has ? wc.deg(wc.d.temp) + "  " + (wc.d.text || "") : "" }
   property string query: ""
@@ -50,16 +50,16 @@ Card {
     Column {
       id: col; width: parent.width; spacing: 10
       // change city
-      Text { textFormat: Text.PlainText; text: wc.has ? "CHANGE CITY" : "PICK YOUR CITY"; color: "#88ffffff"; font { pixelSize: 10; letterSpacing: 1.2; weight: Font.DemiBold } }
+      Text { textFormat: Text.PlainText; text: wc.has ? Tr.t("CHANGE CITY") : Tr.t("PICK YOUR CITY"); color: "#88ffffff"; font { pixelSize: 10; letterSpacing: 1.2; weight: Font.DemiBold } }
       Row {
         width: parent.width; spacing: 8
         Rectangle {
           width: parent.width - sb.width - 8; height: 32; radius: 16; color: "#1c1f2b"; border.color: ti.activeFocus ? "#4CC2FF" : "#33ffffff"; border.width: 1
           TextInput { id: ti; anchors { fill: parent; leftMargin: 14; rightMargin: 14 } verticalAlignment: TextInput.AlignVCenter; color: "#ffffff"; font.pixelSize: 13; clip: true; selectByMouse: true
             text: wc.query; onTextChanged: wc.query = text; Keys.onReturnPressed: wc.doSearch(); Keys.onEnterPressed: wc.doSearch()
-            Text { anchors.fill: parent; verticalAlignment: Text.AlignVCenter; visible: ti.text === ""; color: "#66ffffff"; font.pixelSize: 13; text: "City name, then Enter" } }
+            Text { anchors.fill: parent; verticalAlignment: Text.AlignVCenter; visible: ti.text === ""; color: "#66ffffff"; font.pixelSize: 13; text: Tr.t("City name, then Enter") } }
         }
-        Pill { id: sb; anchors.verticalCenter: parent.verticalCenter; label: wc.searching ? "..." : "Search"; accent: true; onClicked: wc.doSearch() }
+        Pill { id: sb; anchors.verticalCenter: parent.verticalCenter; label: wc.searching ? "..." : Tr.t("Search"); accent: true; onClicked: wc.doSearch() }
       }
       Text { textFormat: Text.PlainText; visible: wc.note !== ""; width: parent.width; wrapMode: Text.Wrap; color: "#ffb454"; font.pixelSize: 11; text: wc.note }
       Repeater {
@@ -78,21 +78,21 @@ Card {
         Image { width: 84; height: 84; source: wc.icon(wc.d.code, wc.d.isDay !== false); sourceSize: Qt.size(96, 96); smooth: true }
         Column {
           anchors.verticalCenter: parent.verticalCenter; spacing: 1
-          Text { textFormat: Text.PlainText; text: wc.d.place || "Weather"; color: "#ccffffff"; font.pixelSize: 13 }
+          Text { textFormat: Text.PlainText; text: wc.d.place || Tr.t("Weather"); color: "#ccffffff"; font.pixelSize: 13 }
           Text { textFormat: Text.PlainText; text: wc.deg(wc.d.temp); color: "#ffffff"; font.pixelSize: 46; font.weight: Font.Bold }
           Text { textFormat: Text.PlainText; text: (wc.d.text || "") + "   -   feels like " + wc.deg(wc.d.feels) + (wc.d.wind !== undefined ? "   -   wind " + wc.d.wind + " km/h" : ""); color: "#b3ffffff"; font.pixelSize: 12 }
         }
       }
       Text { visible: !wc.has; width: parent.width; wrapMode: Text.Wrap; color: "#ffb454"; font.pixelSize: 13
-        text: wc.d.problem === "no-location" ? "Pick your city above to see the weather." : (wc.d.problem === "offline" ? "Can not reach the weather service right now. Showing nothing rather than guessing." : "Loading the weather...") }
+        text: wc.d.problem === "no-location" ? Tr.t("Pick your city above to see the weather.") : (wc.d.problem === "offline" ? Tr.t("Can not reach the weather service right now. Showing nothing rather than guessing.") : Tr.t("Loading the weather...")) }
       Text { visible: wc.has && (wc.d.stale === true || wc.d.problem === "offline"); width: parent.width; color: "#ffb454"; font.pixelSize: 11; wrapMode: Text.Wrap
-        text: "Offline - these numbers are from " + wc.ago() + " minutes ago." }
+        text: Tr.t("Offline - these numbers are from ") + wc.ago() + " minutes ago." }
       Row {
         spacing: 8
-        Pill { label: "Refresh"; onClicked: wc.w.weatherRefresh(true) }
+        Pill { label: Tr.t("Refresh"); onClicked: wc.w.weatherRefresh(true) }
         Pill { label: "\u00b0C"; accent: !wc.fahrenheit; onClicked: wc.setUnit("C") }
         Pill { label: "\u00b0F"; accent: wc.fahrenheit; onClicked: wc.setUnit("F") }
-        Text { textFormat: Text.PlainText; visible: wc.has && wc.ago() >= 0; anchors.verticalCenter: parent.verticalCenter; color: "#80ffffff"; font.pixelSize: 11; text: "updated " + wc.ago() + " min ago" }
+        Text { textFormat: Text.PlainText; visible: wc.has && wc.ago() >= 0; anchors.verticalCenter: parent.verticalCenter; color: "#80ffffff"; font.pixelSize: 11; text: Tr.t("updated ") + wc.ago() + " min ago" }
       }
       // next hours
       Text { visible: wc.has && (wc.d.hourly || []).length > 0; text: "NEXT HOURS"; color: "#88ffffff"; font { pixelSize: 10; letterSpacing: 1.2; weight: Font.DemiBold } }

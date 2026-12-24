@@ -30,6 +30,7 @@ ShellRoot {
   // the width every dock-sourced menu / list panel may have: about 1.6 x the thickness of the dock it comes from (see `menuW` in the dock window)
   function menuWOf(name) { for (var i = 0; i < root.dockWins.length; i++) if (root.dockWins[i].modelData.name === name) return root.dockWins[i].menuW; return root.dockWins.length ? root.dockWins[0].menuW : 180 }
   Binding { target: Where; property: "menuW"; value: root.menuWOf(Where.screenName) }
+  Binding { target: Tr; property: "code"; value: Tr.pick(root.language, Quickshell.env("LC_ALL") || Quickshell.env("LC_MESSAGES") || Quickshell.env("LANG") || "") }
   Binding { target: Where; property: "glassMenus"; value: root.menuStyle !== "classic" }
   Binding { target: Where; property: "glassVariant"; value: root.menuStyle === "glassA" ? "a" : root.menuStyle === "glassB" ? "b" : root.menuStyle === "glassC" ? "c" : "" }
   // the dock wave: icons lift and settle like a wave following the cursor. Off in light mode and when animations are off.
@@ -47,6 +48,7 @@ ShellRoot {
   readonly property real waveAmp: lensZoom
   property bool snapPickerOn: true            // the layout panel when dragging a window to the top edge (Settings)
   property bool snapAssist: true              // after a snap, offer the other windows for the empty spots (Settings)
+  property string language: "auto"          // auto = the computer's language, or one of SnapDock's own list (see Tr.codes); English where a text has no translation
   property string menuStyle: "classic"      // classic | glassA | glassB | glassC: the material of every menu and card (and the gliding highlight in their rows)
   property string menus: "off"              // menus / cards: off | slide (they slide out of the dock edge, away from the screen edge)
   property string dockStyle: "classic"      // classic | glassA | glassB | glassC | glassD: what lights the focused / hovered app in the dock (Settings > Dock look)
@@ -57,13 +59,15 @@ ShellRoot {
   property bool dockExpanded: false         // the dock shows the names of its items (grown away from the screen edge)
   readonly property bool expandOn: expand === "on"
   property bool rtlForce: false             // QA only: lay the handle out as a right-to-left language does
-  readonly property bool rtl: rtlForce || Qt.application.layoutDirection === Qt.RightToLeft
+  readonly property bool rtl: rtlForce || Tr.rtl || Qt.application.layoutDirection === Qt.RightToLeft
   onRtlChanged: Where.rtl = root.rtl
   // the name shown beside an icon while the dock is expanded: the app's own name, else the last part of its id ("org.gnome.TextEditor" -> "TextEditor")
   function niceName(it) { var n = (it && it.name) || ""; if (n) return n; var id = (it && it.id) || ""; var k = id.split("."); var s = k[k.length - 1] || id; return s.charAt(0).toUpperCase() + s.slice(1) }
   function toggleExpanded() { settingsCmd(["set", "dockExpanded", dockExpanded ? "false" : "true"]) }
   property string glass: "off"              // dock material: off (our usual finish) | cobalt | smoke (Settings: Dock material)
   property bool marqueeGlow: true           // the soft breathing light behind the Marquee Socials icon (Settings: Marquee glow)
+  property bool sendFollow: true            // Ctrl+Super+Shift+N sends the window AND goes with it (like Omarchy's Super+Shift+N); false = it goes alone
+  property bool snapKeys: true               // Ctrl+Alt+digit / M / N / B snap keys, registered at runtime (hyprctl eval hl.bind), never written to a file
   property bool winControls: true           // the per-window control pill + drag-to-edge (Settings: Window controls)     // every decorative animation asks this one flag
   property var focusMode: []        // canonical app ids; [] = show everything (full strip)
   property var webShortcuts: []     // [{id,name,url,icon}]
@@ -72,6 +76,18 @@ ShellRoot {
   property bool clock24h: false
   readonly property var clockFaces: [ { id: "neon", name: "Neon" }, { id: "flip", name: "Flip" }, { id: "digital", name: "Digital" }, { id: "analog", name: "Analog" }, { id: "minimal", name: "Minimal" }, { id: "classic", name: "Classic" }, { id: "aqua", name: "Aqua" }, { id: "crystal", name: "Crystal" }, { id: "ring", name: "Glass ring" } ]
   function clockFaceName(id) { for (var i = 0; i < clockFaces.length; i++) if (clockFaces[i].id === id) return clockFaces[i].name; return id }
+  function lookName(id) { var m = ({ classic: "Classic", glassA: "Glass A", glassB: "Glass B", glassC: "Glass C", glassD: "Glass D", wave: "WAVE", neon: "Neon ring" }); return m[id] || "" }
+  // The one-time "New dock looks" card after an update: shown once (the flag is saved the moment it opens), only when bin/snapdock run set SNAPDOCK_NOTICE (the real service), never in a test tree.
+  function noticeScreenName() { var sc = Quickshell.screens; for (var i = 0; i < sc.length; i++) if (screenOn(sc[i])) return sc[i].name; return primaryName() }
+  function maybeShowLooksNotice() {
+    if (!settingsLoaded || settingsRaw.looksNoticeSeen === true) return
+    if (Quickshell.env("SNAPDOCK_NOTICE") !== "1") return
+    settingsCmd(["set", "looksNoticeSeen", "true"])
+    looksCard.notice = true
+    toggleCard("looks", noticeScreenName())
+    log("looks notice shown")
+  }
+  Timer { interval: 12000; running: true; repeat: false; onTriggered: root.maybeShowLooksNotice() }
   function openClockFaces(sn) { if (!clockCard.open) toggleCard("clock", sn); clockCard.showFaces() }
   property string clockStyle: "neon"   // analog | digital | flip | minimal | neon (the 3.x default)
   property var settingsRaw: ({})
@@ -254,6 +270,39 @@ ShellRoot {
   Connections { target: Hyprland; function onRawEvent(ev) { if (["openwindow", "closewindow", "movewindow", "movewindowv2", "activewindow", "activewindowv2", "windowtitle", "windowtitlev2", "changefloatingmode", "urgent"].indexOf(ev.name) >= 0) debounce.restart() } }
   Connections { target: DesktopEntries.applications; function onValuesChanged() { root.rebuildIndex(); root.healLegacyPins(); debounce.restart() } }
 
+  // ---- snap keys: Ctrl+Alt+1..0 / M / N / B, registered with the RUNNING compositor (a Lua `hl.bind` through hyprctl eval; nothing is written to any file).
+  // A key that is already bound to anything is left alone (never overrides your own or Omarchy's keys), and a config reload forgets runtime binds, so they are set again then.
+  // Fixed strings only: the key names and the action list below, and this dock's own bin folder when it is a plain path.
+  readonly property var snapKeyMap: ({ "1": "third1", "2": "third2", "3": "third3", "4": "left", "5": "right", "6": "top", "B": "bottom", "7": "tl", "8": "tr", "9": "bl", "0": "br", "M": "togglemax", "N": "min" })
+  property var snapKeysDone: ({})
+  function registerSnapKeys() {
+    if (!snapKeys || !/^[A-Za-z0-9_\/.-]+$/.test(binDir)) return
+    keysQuery.running = true
+  }
+  Process {
+    id: keysQuery
+    command: ["hyprctl", "-j", "binds"]
+    stdout: StdioCollector { onStreamFinished: {
+      var have = {}, b = []
+      try { b = JSON.parse(text) } catch (e) { b = [] }
+      for (var i = 0; i < b.length; i++) if (b[i].modmask === 12) have[String(b[i].key).toUpperCase()] = true
+      var parts = [], names = []
+      for (var k in root.snapKeyMap) { if (have[k]) continue; parts.push('hl.bind("CTRL + ALT + ' + k + '", hl.dsp.exec_cmd("' + root.binDir + '/snapdock win ' + root.snapKeyMap[k] + '"))'); names.push(k) }
+      // Ctrl+Super+Shift+1..0 = send the focused window to workspace N (Omarchy's own Super+Shift+N stays as it is). Keys are the digit KEYCODES 10..19, like Omarchy's.
+      var haveSend = {}
+      for (var q = 0; q < b.length; q++) if (b[q].modmask === 69) haveSend[String(b[q].keycode !== undefined && b[q].keycode > 0 ? b[q].keycode : b[q].key)] = true
+      var sent = []
+      for (var n = 1; n <= 10; n++) { var kc = 9 + n; if (haveSend[String(kc)] || haveSend["code:" + kc]) continue; parts.push('hl.bind("CTRL + SUPER + SHIFT + code:' + kc + '", hl.dsp.exec_cmd("' + root.binDir + '/snapdock win ws' + n + '"))'); sent.push(n % 10) }
+      if (sent.length) names.push("(+ Ctrl+Super+Shift+" + sent.join(",") + " = send to workspace)")
+      if (!parts.length) { root.log("snap keys: nothing to add (all already bound)"); return }
+      keysCtl.command = ["hyprctl", "eval", parts.join("; ")]; keysCtl.running = true
+      root.log("snap keys registered: Ctrl+Alt+" + names.join(","))
+    } }
+  }
+  Timer { id: keysT; interval: 900; onTriggered: root.registerSnapKeys() }
+  Process { id: keysCtl; stderr: StdioCollector { onStreamFinished: if (text.length) root.log("snap keys: " + text.trim()) } }
+  Connections { target: Hyprland; function onRawEvent(ev) { if (ev.name === "configreloaded" && root.snapKeys) keysT.restart() } }
+
   // ---- settings: watch the file (inotify), read-only here; writes go through sd-settings
   FileView {
     id: sf
@@ -285,11 +334,26 @@ ShellRoot {
     if (barState === n) return
     var first = barState < 0
     barState = n
-    if (first && !want) { barCtl.command = [binDir + "/snapdock-bar", "restore"]; barCtl.running = true; return }   // bar off at login: give back a stock bar a crash or a power cut may have left hidden (only ever undoes what SnapDock itself hid)
-    log("top bar: " + (want ? "start" : "stop") + " the service")
-    barCtl.command = ["systemctl", "--user", want ? "start" : "stop", "snapdock-bar.service"]
+    if (first) { if (!want) { barCtl.command = [binDir + "/snapdock-bar", "restore"]; barCtl.running = true }; return }   // at login only give back a stock bar a crash may have left hidden; never install or remove a bar by itself   // bar off at login: give back a stock bar a crash or a power cut may have left hidden (only ever undoes what SnapDock itself hid)
+    // The SnapDock top bar IS the SnapDock Bar plugin inside Omarchy's shell (one bar, all your plugins). The switch installs / removes it; the old separate bar program is never started.
+    log("top bar: " + (want ? "use SnapDock Bar" : "back to Omarchy's bar"))
+    barCtl.command = [binDir + "/snapdock", "omarchy-bar", want ? "ensure" : "ensure-off"]
     barCtl.running = true
   }
+  // Omarchy's own app dock: turned off with Omarchy's own setting (`snapdock omarchy-dock hide`) while "Hide the Omarchy dock" is on, and given back when it is
+  // switched off or when the dock service stops (the unit's ExecStopPost runs `snapdock omarchy-dock show`). Fixed commands only.
+  property int omarchyDockState: -1
+  function syncOmarchyDock(want) {
+    var n = want ? 1 : 0
+    if (omarchyDockState === n) return
+    var first = omarchyDockState < 0
+    omarchyDockState = n
+    if (first && !want) return               // never touch Omarchy's dock unless you asked for it
+    log("Omarchy dock: " + (want ? "hide" : "show"))
+    omarchyDockCtl.command = [binDir + "/snapdock", "omarchy-dock", want ? "hide" : "show"]
+    omarchyDockCtl.running = true
+  }
+  Process { id: omarchyDockCtl; stdout: StdioCollector { onStreamFinished: if (text.length) root.log("omarchy dock: " + text.trim()) } stderr: StdioCollector { onStreamFinished: if (text.length) root.log("omarchy dock: " + text.trim()) } }
   // Desktop widgets are their own program with their own service, started while at least one widget is switched on (started, never stopped, at dock start)
   property int widgetsState: -1
   function syncWidgets(want) {
@@ -344,6 +408,7 @@ ShellRoot {
       animations = d.animations !== false
       waveMode = d.wave || "normal"
       syncBar(d.bar === true)
+      syncOmarchyDock(d.hideOmarchyDock === true)
       syncWidgets(Array.isArray(d.widgets) && d.widgets.length > 0)
       virtualDocks = d.virtualDocks === true
       // once: docks an earlier build had switched off come back (see sd-settings docks-all-on); after that, your choice stands
@@ -351,6 +416,10 @@ ShellRoot {
       updatesBadge = d.updatesBadge !== false
       updatesHours = Math.max(1, Math.min(48, parseInt(d.updatesHours) || 6))
       winControls = d.winControls !== false
+      language = typeof d.language === "string" ? d.language : "auto"
+      snapKeys = d.snapKeys !== false
+      sendFollow = d.sendFollow !== false
+      if (snapKeys) keysT.restart()
       marqueeGlow = d.marqueeGlow !== false
       menus = d.menus === "slide" ? "slide" : "off"
       menuStyle = (d.menuStyle === "glassA" || d.menuStyle === "glassB" || d.menuStyle === "glassC") ? d.menuStyle : "classic"
@@ -608,7 +677,7 @@ ShellRoot {
   function brandFor(id, isWeb) { var k = String(id).toLowerCase(); var m = isWeb ? brandHosts : brandApps; return m[k] || "" }
   readonly property var webIcons: ["www.youtube.com", "www.instagram.com", "www.tiktok.com", "x.com", "discord.com", "claude.ai", "gemini.google.com", "mail.google.com", "chat.deepseek.com"]
   // every card the dock can open, by id (cards the build does not have yet are simply absent)
-  function cardMap() { return ({ clock: clockCard, fuel: fuelCard, radio: radioCard, weather: weatherCard, tv: tvCard, power: powerMenu, launchpad: launchpad, shot: shot, zones: zonesEditor, snap: snapPicker, settings: settingsCard, calc: calcCard, notes: notesCard, calendar: calendarCard, wallpaper: wallCard, displays: displaysCard, saver: saverCard, lanmouse: lanMouseCard, help: helpCard }) }
+  function cardMap() { return ({ clock: clockCard, fuel: fuelCard, radio: radioCard, weather: weatherCard, tv: tvCard, power: powerMenu, launchpad: launchpad, shot: shot, zones: zonesEditor, snap: snapPicker, settings: settingsCard, calc: calcCard, notes: notesCard, calendar: calendarCard, wallpaper: wallCard, displays: displaysCard, saver: saverCard, themes: themesCard, lanmouse: lanMouseCard, help: helpCard, looks: looksCard }) }
   readonly property int bucket: iconSize <= 48 ? 48 : iconSize <= 64 ? 64 : iconSize <= 96 ? 96 : 128
 
   // window menu state
@@ -627,67 +696,75 @@ ShellRoot {
   }
   // a click on one of the three bar looks in Settings. A look is only visible while the SnapDock bar is on, so choosing one also switches the bar on.
   function pickBarLook(v) {
-    settingsCmd(["set", "barLook", v])
-    if (settingValue("bar") !== true) { settingsCmd(["set", "bar", "true"]); sayToast("SnapDock top bar on, look " + String(v).toUpperCase()) }
+    // SnapDock Bar is the bar: choosing a look saves it and makes the bar wear it now (a few seconds; Omarchy reloads the bar plugin)
+    sayToast("SnapDock Bar, look " + String(v).toUpperCase() + " ...")
+    barCtl.command = [binDir + "/snapdock", "omarchy-bar", "look", String(v) === "b" || String(v) === "c" ? String(v) : "a"]
+    barCtl.running = true
   }
   function closeToolMenu() { toolMenuFor = ""; toolMenuEntries = [] }
   function openIn(id, screenName) { return function() { toggleCard(id, screenName) } }
   function toolEntries(id) {
     var sn = Where.screenName
-    var open = function(c) { return { label: "Open", run: function() { toggleCard(c, sn) } } }
+    var open = function(c) { return { label: Tr.t("Open"), run: function() { toggleCard(c, sn) } } }
     var set = function(k, v) { return function() { settingsCmd(["set", k, JSON.stringify(v)]) } }
-    var hideDock = { label: "Hide the dock on this screen", run: function() { closeDock(sn) } }
+    var hideDock = { label: Tr.t("Hide the dock on this screen"), run: function() { closeDock(sn) } }
     var sepL = { sep: true }
-    var settingsE = { label: "SnapDock settings…", run: function() { toggleCard("settings", sn) } }
-    var wg = function(k, nm) { return { label: hasWidget(k) ? "Remove the " + nm + " widget from the desktop" : "Make this a desktop widget", sub: hasWidget(k) ? "\u2713" : "", run: function() { toggleWidget(k) } } }
+    var settingsE = { label: Tr.t("SnapDock settings…"), run: function() { toggleCard("settings", sn) } }
+    var wg = function(k, nm) { return { label: hasWidget(k) ? "Remove the " + nm + " widget from the desktop" : Tr.t("Make this a desktop widget"), sub: hasWidget(k) ? "\u2713" : "", run: function() { toggleWidget(k) } } }
     if (id === "dock") {
       var scr = screenByName(sn), lay = layoutOf(scr)
-      var edgeE = function(e, t) { return { label: "Move the dock to the " + t, sub: lay.edge === e ? "\u2713" : "", run: function() { setLayout(scr, e, "") } } }
-      return [ { label: "Bigger icons", sub: sizeNow(scr) + " px", run: function() { stepSize(scr, 1) } },
-               { label: "Smaller icons", run: function() { stepSize(scr, -1) } },
-               { label: "Icon size: automatic", sub: lay.size === 0 ? "\u2713" : "", run: function() { setSize(scr, 0) } },
+      var edgeE = function(e, t) { return { label: Tr.t("Move the dock to the ") + t, sub: lay.edge === e ? "\u2713" : "", run: function() { setLayout(scr, e, "") } } }
+      return [ { label: Tr.t("Dock looks\u2026"), sub: lookName(dockStyle), run: function() { toggleCard("looks", sn) } },
+               { label: Tr.t("Themes\u2026"), sub: Tr.t("every theme on this computer"), run: function() { toggleCard("themes", sn) } },
+               { label: Tr.t("Screens\u2026"), sub: Tr.t("arrange up/down, align"), run: function() { toggleCard("displays", sn) } },
+               { sep: true },
+               { label: Tr.t("Bigger icons"), sub: sizeNow(scr) + " px", run: function() { stepSize(scr, 1) } },
+               { label: Tr.t("Smaller icons"), run: function() { stepSize(scr, -1) } },
+               { label: Tr.t("Icon size: automatic"), sub: lay.size === 0 ? "\u2713" : "", run: function() { setSize(scr, 0) } },
                { sep: true },
                edgeE("bottom", "bottom"), edgeE("top", "top"), edgeE("left", "left"), edgeE("right", "right"),
                { sep: true },
-               { label: "Show everything on this dock", sub: lay.role === "full" ? "\u2713" : "", run: function() { setLayout(scr, "", "full") } },
-               { label: "Compact: essentials only", sub: lay.role === "compact" ? "\u2713" : "", run: function() { setLayout(scr, "", "compact") } },
-               { label: isPrimary(scr) ? "This is the primary screen" : "Make this the primary screen", disabled: isPrimary(scr), run: function() { setPrimary(scr) } },
+               { label: Tr.t("Show everything on this dock"), sub: lay.role === "full" ? "\u2713" : "", run: function() { setLayout(scr, "", "full") } },
+               { label: Tr.t("Compact: essentials only"), sub: lay.role === "compact" ? "\u2713" : "", run: function() { setLayout(scr, "", "compact") } },
+               { label: isPrimary(scr) ? Tr.t("This is the primary screen") : Tr.t("Make this the primary screen"), disabled: isPrimary(scr), run: function() { setPrimary(scr) } },
                { sep: true },
-               { label: "SnapDock settings\u2026", run: function() { toggleCard("settings", sn) } } ]
+               { label: Tr.t("SnapDock settings\u2026"), run: function() { toggleCard("settings", sn) } } ]
     }
-    if (id === "clock") return [wg("clock", "clock"), { label: hasWidget("weather") ? "Remove the weather widget from the desktop" : "Make the weather a desktop widget", sub: hasWidget("weather") ? "\u2713" : "", run: function() { toggleWidget("weather") } }, sepL, open("clock"), { label: "Refresh the weather", run: function() { widgets.weatherRefresh(true) } }, sepL,
-      { label: "24-hour time", sub: clock24h ? "✓" : "", run: set("clock24h", !clock24h) }, sepL,
-      { label: "Clock face…", sub: clockFaceName(clockStyle), run: function() { openClockFaces(sn) } }]
+    if (id === "clock") return [wg("clock", "clock"), { label: hasWidget("weather") ? Tr.t("Remove the weather widget from the desktop") : Tr.t("Make the weather a desktop widget"), sub: hasWidget("weather") ? "\u2713" : "", run: function() { toggleWidget("weather") } }, sepL, open("clock"), { label: Tr.t("Refresh the weather"), run: function() { widgets.weatherRefresh(true) } }, sepL,
+      { label: Tr.t("24-hour time"), sub: clock24h ? "✓" : "", run: set("clock24h", !clock24h) }, sepL,
+      { label: Tr.t("Clock face…"), sub: clockFaceName(clockStyle), run: function() { openClockFaces(sn) } }]
     if (id === "scroller") {
-      var rows = widgetKinds.map(function(w) { return { label: w.name, sub: hasWidget(w.id) ? "on the desktop \u2713" : "put on desktop", run: function() { toggleWidget(w.id) } } })
-      return rows.concat([sepL, { label: "Choose coins, stocks, flights, teams\u2026", run: function() { settingsCard.pickKind = ""; settingsCard.openSection = "scroller"; toggleCard("settings", sn) } }])
+      var rows = widgetKinds.map(function(w) { return { label: w.name, sub: hasWidget(w.id) ? Tr.t("on the desktop \u2713") : Tr.t("put on desktop"), run: function() { toggleWidget(w.id) } } })
+      return rows.concat([sepL, { label: Tr.t("Choose coins, stocks, flights, teams\u2026"), run: function() { settingsCard.pickKind = ""; settingsCard.openSection = "scroller"; toggleCard("settings", sn) } }])
     }
-    if (id === "fuel") return [wg("fuel", "fuel gauge"), sepL, open("fuel"), { label: "Refresh now", run: function() { widgets.fuelRefresh(true) } }, sepL, settingsE]
+    if (id === "fuel") return [wg("fuel", "fuel gauge"), sepL, open("fuel"), { label: Tr.t("Refresh now"), run: function() { widgets.fuelRefresh(true) } }, sepL, settingsE]
     if (id === "radio") return [open("radio"),
-      { label: "Play / pause", run: function() { widgets.radioDo(["toggle"]) } },
-      { label: "Stop the radio", run: function() { widgets.radioDo(["stop"]) } },
-      { label: "Mute / unmute", run: function() { widgets.radioDo(["mute"]) } }]
-    if (id === "shot") return [{ label: "Screenshot: area", run: function() { shot.rec = false; shot.take("area") } },
-      { label: "Screenshot: window", run: function() { shot.rec = false; shot.take("window") } },
-      { label: "Screenshot: full screen", run: function() { shot.rec = false; shot.take("full") } },
-      { label: "Screenshot in 3 seconds", run: function() { shot.rec = false; shot.take("timer") } }, sepL,
-      { label: shot.recording ? "Stop recording" : "Record the screen", run: function() { if (shot.recording) shot.stopRecording(); else { shot.rec = true; shot.take("full") } } },
-      { label: "Open the Pictures folder", run: function() { Quickshell.execDetached([binDir + "/sd-launch", "--path", Quickshell.env("HOME") + "/Pictures"]) } }]
-    if (id === "trash") return [{ label: "Open the trash", run: function() { runAction([binDir + "/sd-launch", "--path", "trash:///"]) } },
-      { label: "Empty the trash…", danger: true, run: function() { toolMenuTitle = "Empty the trash? This cannot be undone"; toolMenuEntries = [
-          { label: "Yes, empty it for good", danger: true, run: function() { runAction(["gio", "trash", "--empty"]) } },
-          { label: "No, keep my files", run: function() {} } ]; toolMenuFor = "trash" } }]
-    if (id === "rabbit-ears") return [{ label: "Open Rabbit Ears", run: function() { openRabbitEars() } }]
-    if (id === "lock") return [{ label: "Lock the screen", run: function() { runAction(["omarchy-system-lock"]) } }]
-    if (id === "desktop") return [{ label: "Show the desktop / bring windows back", run: function() { hy.showDesktop() } }]
-    if (id === "calendar" || id === "calc" || id === "notes" || id === "wallpaper" || id === "saver" || id === "lanmouse" || id === "settings")
+      { label: Tr.t("Play / pause"), run: function() { widgets.radioDo(["toggle"]) } },
+      { label: Tr.t("Stop the radio"), run: function() { widgets.radioDo(["stop"]) } },
+      { label: Tr.t("Mute / unmute"), run: function() { widgets.radioDo(["mute"]) } }]
+    if (id === "shot") return [{ label: Tr.t("Screenshot: area"), run: function() { shot.rec = false; shot.take("area") } },
+      { label: Tr.t("Screenshot: window"), run: function() { shot.rec = false; shot.take("window") } },
+      { label: Tr.t("Screenshot: full screen"), run: function() { shot.rec = false; shot.take("full") } },
+      { label: Tr.t("Screenshot in 3 seconds"), run: function() { shot.rec = false; shot.take("timer") } }, sepL,
+      { label: shot.recording ? Tr.t("Stop recording") : Tr.t("Record the screen"), run: function() { if (shot.recording) shot.stopRecording(); else { shot.rec = true; shot.take("full") } } },
+      { label: Tr.t("Open the Pictures folder"), run: function() { Quickshell.execDetached([binDir + "/sd-launch", "--path", Quickshell.env("HOME") + "/Pictures"]) } }]
+    if (id === "trash") return [{ label: Tr.t("Open the trash"), run: function() { runAction([binDir + "/sd-launch", "--path", "trash:///"]) } },
+      { label: Tr.t("Empty the trash…"), danger: true, run: function() { toolMenuTitle = "Empty the trash? This cannot be undone"; toolMenuEntries = [
+          { label: Tr.t("Yes, empty it for good"), danger: true, run: function() { runAction(["gio", "trash", "--empty"]) } },
+          { label: Tr.t("No, keep my files"), run: function() {} } ]; toolMenuFor = "trash" } }]
+    if (id === "rabbit-ears") return [{ label: Tr.t("Open Rabbit Ears"), run: function() { openRabbitEars() } }]
+    if (id === "lock") return [{ label: Tr.t("Lock the screen"), run: function() { runAction(["omarchy-system-lock"]) } }]
+    if (id === "desktop") return [{ label: Tr.t("Show the desktop / bring windows back"), run: function() { hy.showDesktop() } }]
+    if (id === "wallpaper") return [open(id), { label: Tr.t("Themes\u2026"), run: function() { toggleCard("themes", sn) } }, settingsE]
+    if (id === "settings") return [open(id), { label: Tr.t("Screens\u2026 (arrange up/down, align)"), run: function() { toggleCard("displays", sn) } }, settingsE]
+    if (id === "calendar" || id === "calc" || id === "notes" || id === "saver" || id === "lanmouse")
       return [open(id), settingsE]
-    if (id === "snap") return [{ label: "Snap layouts…", run: function() { snapPicker.openFor(Where.screen(), null) } },
-      { label: "Auto-pair a new window", sub: autoHalves ? "✓" : "", run: set("autoHalves", !autoHalves) }]
+    if (id === "snap") return [{ label: Tr.t("Snap layouts…"), run: function() { snapPicker.openFor(Where.screen(), null) } },
+      { label: Tr.t("Auto-pair a new window"), sub: autoHalves ? "✓" : "", run: set("autoHalves", !autoHalves) }]
     if (id === "zones") return [open("zones"), settingsE]
-    if (id === "launchpad" || id === "search") return [{ label: "Open", run: function() { toggleCard(id, sn) } }]
-    if (id === "power") return [{ label: "Lock", run: function() { runAction(["omarchy-system-lock"]) } },
-      { label: "Open the power menu", run: function() { toggleCard("power", sn) } }]
+    if (id === "launchpad" || id === "search") return [{ label: Tr.t("Open"), run: function() { toggleCard(id, sn) } }]
+    if (id === "power") return [{ label: Tr.t("Lock"), run: function() { runAction(["omarchy-system-lock"]) } },
+      { label: Tr.t("Open the power menu"), run: function() { toggleCard("power", sn) } }]
     return [open(id), settingsE]
   }
   property var menuItem: null
@@ -697,29 +774,29 @@ ShellRoot {
 
   // ---- the dock: one panel per connected screen. Icons shrink to fit THAT screen (portrait / 3rd monitor) ----
   readonly property var toolsLeft: [
-    { id: "search",    icon: "search",       tip: "Search" },
-    { id: "launchpad", icon: "launchpad",    tip: "All apps" },
-    { id: "shot",      icon: "screenshot",   tip: "Screenshot" },
-    { id: "snap",      icon: "snap",         tip: "Snap layouts" },
-    { id: "zones",     icon: "displays",     tip: "Custom layouts (1-4 zones per screen)" }
+    { id: "search",    icon: "search",       tip: Tr.t("Search") },
+    { id: "launchpad", icon: "launchpad",    tip: Tr.t("All apps") },
+    { id: "shot",      icon: "screenshot",   tip: Tr.t("Screenshot") },
+    { id: "snap",      icon: "snap",         tip: Tr.t("Snap layouts") },
+    { id: "zones",     icon: "displays",     tip: Tr.t("Custom layouts (1-4 zones per screen)") }
   ]
   readonly property var toolsMid: [
-    { id: "calc",      icon: "calculator",   tip: "Calculator" },
-    { id: "notes",     icon: "notes",        tip: "Notes" },
-    { id: "radio",     icon: "radio",        tip: "1UP Radio" },
-    { id: "scroller",  icon: "scroller",     tip: "Desktop widgets: crypto, stocks, flights, sports" },
-    { id: "rabbit-ears", icon: "rabbit-ears", tip: "Rabbit Ears" },
-    { id: "wallpaper", icon: "wallpaper",    tip: "Wallpapers" },
-    { id: "saver",     icon: "screensaver",  tip: "Screensavers" },
-    { id: "desktop",   icon: "show-desktop", tip: "Show desktop" },
-    { id: "lock",      icon: "lock",         tip: "Lock screen" },
-    { id: "trash",     icon: "trash",        tip: "Trash" },
-    { id: "lanmouse",  icon: "lanmouse",     tip: "Share mouse & keyboard" }
+    { id: "calc",      icon: "calculator",   tip: Tr.t("Calculator") },
+    { id: "notes",     icon: "notes",        tip: Tr.t("Notes") },
+    { id: "radio",     icon: "radio",        tip: Tr.t("1UP Radio") },
+    { id: "scroller",  icon: "scroller",     tip: Tr.t("Desktop widgets: crypto, stocks, flights, sports") },
+    { id: "rabbit-ears", icon: "rabbit-ears", tip: Tr.t("Rabbit Ears") },
+    { id: "wallpaper", icon: "wallpaper",    tip: Tr.t("Wallpapers") },
+    { id: "saver",     icon: "screensaver",  tip: Tr.t("Screensavers") },
+    { id: "desktop",   icon: "show-desktop", tip: Tr.t("Show desktop") },
+    { id: "lock",      icon: "lock",         tip: Tr.t("Lock screen") },
+    { id: "trash",     icon: "trash",        tip: Tr.t("Trash") },
+    { id: "lanmouse",  icon: "lanmouse",     tip: Tr.t("Share mouse & keyboard") }
   ]
   readonly property var toolsRight: [
-    { id: "calendar",  icon: "calendar",     tip: "Calendar" },
-    { id: "settings",  icon: "settings",     tip: "Settings" },
-    { id: "power",     icon: "power",        tip: "Power" }
+    { id: "calendar",  icon: "calendar",     tip: Tr.t("Calendar") },
+    { id: "settings",  icon: "settings",     tip: Tr.t("Settings") },
+    { id: "power",     icon: "power",        tip: Tr.t("Power") }
   ]
   property string hoverTip: ""
   function cardObj(id) { return cardMap()[id] || null }
@@ -784,7 +861,7 @@ ShellRoot {
           color: ma.containsMouse ? "#e61c2236" : "#40ffffff"; border.width: ma.containsMouse ? 1 : 0; border.color: "#334c9bff"
           Behavior on width { NumberAnimation { duration: 120 } }
           Behavior on height { NumberAnimation { duration: 120 } }
-          Text { visible: ma.containsMouse; anchors.centerIn: parent; text: "Show the dock here"; color: "#ffffff"; font.pixelSize: 12; font.weight: Font.Medium }
+          Text { visible: ma.containsMouse; anchors.centerIn: parent; text: Tr.t("Show the dock here"); color: "#ffffff"; font.pixelSize: 12; font.weight: Font.Medium }
         }
         MouseArea { id: ma; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: root.openDock(dh.modelData.name) }
       }
@@ -839,6 +916,7 @@ ShellRoot {
       readonly property real labelW: vert ? extraV - 6 : 0
       readonly property int faceH: vert ? Math.max(sz + 22, Math.ceil(row.width) + 14) : sz + 22
       readonly property int waveRise: vert ? 0 : Math.round(root.lensZoom * (sz + 10)) + 2    // headroom for the biggest scaled icon (row docks only; the lens is for rows)
+      onWaveXChanged: if (waveX < -9999) glideState.lastPill = null
       property real waveX: -100000          // the cursor x on THIS dock (one input for the whole dock); < -9999 = not over it
       implicitHeight: vert ? Math.min(row.implicitHeight + 24, Math.max(120, modelData.height - 80)) : faceH + 40 + waveRise
       // The space the dock reserves must NOT change when apps open or close: every snap zone is computed from it, so a reserve that
@@ -909,7 +987,7 @@ ShellRoot {
           onHoveredChanged: if (!hovered) win.waveX = -100000
         }
         MouseArea { anchors.fill: parent; acceptedButtons: Qt.RightButton; onClicked: function(m) { root.anchorPoint(dockFace, m.x, m.y); root.openToolMenu("dock", "Dock on " + win.modelData.name, win.modelData.name) } }
-        DockLens { id: dockLens; ref: dockFace; row: row; pointerX: win.waveX; zoom: (win.vert || win.growOn) ? 0 : root.lensZoom; size: win.sz }
+        DockLens { id: dockLens; ref: dockFace; row: row; pointerX: win.waveX; onRelaid: { if (waveHover.hovered) { var px = Math.round(waveHover.point.position.x); if (px !== win.waveX) win.waveX = px } } zoom: (win.vert || win.growOn) ? 0 : root.lensZoom; size: win.sz }
         // gliding pills (off unless Settings > Dock motion is on): one behind the focused app, one that follows the pointer
         // Which icon the pointer is over, for the gliding highlight and the label, taken from the ONE dock-wide pointer input and the icons' RESTING cells.
         // (The per-icon mouse areas follow the magnifier: while the wave moves the icons under a pointer that has stopped, Qt does not re-send "entered",
@@ -923,10 +1001,21 @@ ShellRoot {
             var d = Math.abs(x - (row.x + c.x + c.width / 2))
             if (d < bd) { bd = d; best = c }
           }
-          return (best && bd <= best.width * 0.75) ? best : null
+          if (best && bd <= best.width * 0.75) return best
+          // not over an app / tool icon: over the clock, the weather or the gauge (tiles that are not icons)? the pill goes to THAT tile, it never jumps away
+          for (var j = 0; j < row.children.length; j++) {
+            var t = row.children[j]
+            if (!t || !t.visible || t.width <= 2 || t.height <= 2) continue
+            var l = row.x + t.x
+            if (x >= l && x <= l + t.width) return t
+          }
+          return null
         }
         QtObject { id: glideState; property Item hoverItem: null; property Item focusItem: null; property real toolAlong: -1
-          readonly property Item pillItem: (root.glideMode !== "off" && waveHover.enabled) ? dockFace.iconAtX(win.waveX) : hoverItem }   // toolAlong: position along the dock of a hovered clock / weather / gauge (they are not DockIcons), -1 = none
+          readonly property Item pillItem: (root.glideMode !== "off" && waveHover.enabled) ? dockFace.iconAtX(win.waveX) : hoverItem
+          // the last thing the pointer was on while it is still on the dock: between two icons the pill stays where it was instead of running back to the focused app
+          property Item lastPill: null
+          onPillItemChanged: if (pillItem) lastPill = pillItem }   // toolAlong: position along the dock of a hovered clock / weather / gauge (they are not DockIcons), -1 = none
         HoverHandler { id: faceHover }
         // the expand handle: a small nub on the dock's inner edge near its start; tooltip "Expand" / "Collapse"
         Rectangle {
@@ -955,7 +1044,7 @@ ShellRoot {
           anchors.fill: parent; z: 0
           id: gpA
           kind: "active"; railInner: root.dockStyle !== "wave"; look: root.dockStyle === "glassA" ? "a" : root.dockStyle === "glassB" ? "b" : root.dockStyle === "glassC" ? "c" : root.dockStyle === "glassD" ? "d" : root.dockStyle === "wave" ? "e" : root.dockStyle === "neon" ? "f" : (root.glide === "plate" ? "plate" : "tab"); edge: win.edge; vert: win.vert
-          target: root.glideMode !== "off" ? (root.dockStyle === "wave" ? (glideState.pillItem || glideState.focusItem) : glideState.focusItem) : null; row: row; animate: root.fx
+          target: root.glideMode !== "off" ? (root.dockStyle === "wave" ? (glideState.pillItem || (win.waveX > -9999 ? glideState.lastPill : null) || glideState.focusItem) : glideState.focusItem) : null; row: row; animate: root.fx
           faceW: dockFace.width; faceH: dockFace.height; span: win.growOn
           tabTop: root.glass === "smoke" ? "#e6ffffff" : root.glass === "cobalt" ? "#f0ffffff" : "#d9ffffff"
           tabBot: root.glass === "smoke" ? "#b3d3dff5" : root.glass === "cobalt" ? "#bfcfe3ff" : "#a6dfeaff"
@@ -1038,46 +1127,46 @@ ShellRoot {
           Rectangle { id: sep3; visible: !win.compact || 3 === 2 ; width: win.vert ? win.sz : 1; height: win.vert ? 1 : win.sz; color: "#33ffffff"; y: win.vert ? 0 : 4; transform: Translate { x: lfs3.x }
             LensFollow { id: lfs3; host: sep3; lens: dockLens } }
           // ---- widgets: clock + weather, AI fuel gauge ----
+          // The clock and the weather are TWO dock items (not one block): each has its own place in the row, its own lens cell, its own highlight and its own tooltip.
           Item {
             id: ctlClock
+            readonly property real lensX: lfClock.x      // what a gliding pill needs from its target, like a DockIcon
+            readonly property real lensS: lfClock.s
             visible: win.hiddenBtn.indexOf("clock") < 0
-            width: Math.max(win.sz, clockCol.implicitWidth + 8); height: Math.max(win.sz, clockCol.implicitHeight) + 10
+            width: Math.max(win.sz, clockFace.implicitWidth + 8); height: win.sz + 10
             LensFollow { id: lfClock; host: ctlClock; lens: dockLens }
             transform: [ Translate { x: lfClock.x }, Scale { origin.x: ctlClock.width / 2; origin.y: ctlClock.height; xScale: lfClock.s; yScale: lfClock.s } ]
-            Grid {
-              id: clockCol; anchors.centerIn: parent; spacing: win.vert ? 10 + row.spacing : 6; columns: win.vert ? 1 : 2
-              // A Grid may NOT hold anchored items: Qt refuses to lay them out and drops every
-              // child on the same spot, which is why the clock, the weather glyph and the
-              // temperature used to print on top of each other at the end of the dock
-              // ("Cannot specify anchors for items inside Grid. Grid will not function.").
-              // Each cell is a plain Item; the anchored content sits inside the cell.
-              // The cells are exactly one icon tall so this block keeps the same height as
-              // every other dock item (sz + 10): the dock's Flow top-aligns its children, so
-              // a taller clock block pushed the rest of the icons up and left the clock and
-              // weather floating lower. The weather glyph is 1.3x and overflows its cell
-              // (nothing clips it) - that is the intended "big weather icon" look.
-              readonly property real cellH: win.sz
-              Item {
-                id: clockCell; width: clockFace.implicitWidth; height: clockCol.cellH
-                ClockFace { id: clockFace; objectName: "clockFace"; anchors.centerIn: parent; size: win.sz; style: root.clockStyle; h24: root.clock24h; now: widgets.now }
-              }
-              Item {
-                id: wxCell; width: wxGlyph.implicitWidth; height: clockCol.cellH
-                WeatherGlyph { id: wxGlyph; anchors.centerIn: parent; showTemp: !win.vert; size: Math.round(win.sz * 1.3)
-                  code: widgets.wxCode; isDay: widgets.wxIsDay; temp: widgets.weatherText; stale: widgets.weather ? widgets.weather.stale === true : false }
-              }
+            Item {
+              id: clockCell; width: clockFace.implicitWidth; height: win.sz; anchors.centerIn: parent
+              ClockFace { id: clockFace; objectName: "clockFace"; anchors.centerIn: parent; size: win.sz; style: root.clockStyle; h24: root.clock24h; now: widgets.now }
             }
-            MouseArea { x: clockCol.x + clockCell.x + clockFace.x; y: 0; width: clockFace.width; height: parent.height; acceptedButtons: Qt.LeftButton | Qt.RightButton; hoverEnabled: true
+            MouseArea { anchors.fill: parent; acceptedButtons: Qt.LeftButton | Qt.RightButton; hoverEnabled: true
               onEntered: { root.hoverTip = "Clock"; glideState.toolAlong = win.vert ? mapToItem(dockFace, 0, height / 2).y : mapToItem(dockFace, width / 2, 0).x }
               onExited: { root.hoverTip = ""; glideState.toolAlong = -1 }
               onClicked: function(m) { if (m.button === Qt.RightButton) { root.anchorAt(ctlClock); root.openToolMenu("clock", "Clock & weather", win.modelData.name) } else root.toggleCard("clock", win.modelData.name, win.iconCx(ctlClock)) } }
-            MouseArea { x: clockCol.x + wxCell.x + wxGlyph.x; y: 0; width: wxGlyph.width; height: parent.height; acceptedButtons: Qt.LeftButton | Qt.RightButton; hoverEnabled: true
+          }
+          Item {
+            id: ctlWx
+            readonly property real lensX: lfWx.x
+            readonly property real lensS: lfWx.s
+            visible: win.hiddenBtn.indexOf("clock") < 0
+            width: Math.max(win.sz, wxGlyph.implicitWidth + 8); height: win.sz + 10
+            LensFollow { id: lfWx; host: ctlWx; lens: dockLens }
+            transform: [ Translate { x: lfWx.x }, Scale { origin.x: ctlWx.width / 2; origin.y: ctlWx.height; xScale: lfWx.s; yScale: lfWx.s } ]
+            Item {
+              id: wxCell; width: wxGlyph.implicitWidth; height: win.sz; anchors.centerIn: parent
+              WeatherGlyph { id: wxGlyph; anchors.centerIn: parent; showTemp: !win.vert; size: Math.round(win.sz * 1.3)
+                code: widgets.wxCode; isDay: widgets.wxIsDay; temp: widgets.weatherText; stale: widgets.weather ? widgets.weather.stale === true : false }
+            }
+            MouseArea { anchors.fill: parent; acceptedButtons: Qt.LeftButton | Qt.RightButton; hoverEnabled: true
               onEntered: { root.hoverTip = widgets.weatherTip; glideState.toolAlong = win.vert ? mapToItem(dockFace, 0, height / 2).y : mapToItem(dockFace, width / 2, 0).x }
               onExited: { root.hoverTip = ""; glideState.toolAlong = -1 }
-              onClicked: function(m) { if (m.button === Qt.RightButton) { root.anchorAt(ctlClock); root.openToolMenu("clock", "Clock & weather", win.modelData.name) } else root.toggleCard("weather", win.modelData.name, win.iconCx(ctlClock)) } }
+              onClicked: function(m) { if (m.button === Qt.RightButton) { root.anchorAt(ctlWx); root.openToolMenu("clock", "Clock & weather", win.modelData.name) } else root.toggleCard("weather", win.modelData.name, win.iconCx(ctlWx)) } }
           }
           Item {
             id: ctlFuel
+            readonly property real lensX: lfFuel.x
+            readonly property real lensS: lfFuel.s
             visible: !win.compact && win.hiddenBtn.indexOf("fuel") < 0
             width: win.sz; height: win.sz + 10
             LensFollow { id: lfFuel; host: ctlFuel; lens: dockLens }
@@ -1237,9 +1326,9 @@ ShellRoot {
                   z: 2   // above the row's own mouse area (declared below it): otherwise a click on minimize / maximize / close only focuses the window
                   anchors.left: parent.left; anchors.leftMargin: 0; anchors.right: parent.right; anchors.rightMargin: 0; anchors.bottom: parent.bottom; anchors.bottomMargin: 8; spacing: 6
                   readonly property real bw: Math.floor((width - 12) / 3)
-                  MenuBtn { width: parent.bw; sym: "–"; tip: "minimize"; onClicked: { root.minimizeWin(modelData); root.closeMenu() } }
-                  MenuBtn { width: parent.bw; sym: root.isMaximized(modelData) ? "❐" : "▢"; tip: "maximize/restore"; onClicked: { root.isMaximized(modelData) ? root.unmaximizeWin(modelData) : root.maximizeWin(modelData); root.closeMenu() } }
-                  MenuBtn { width: parent.bw; sym: "✕"; tip: "close"; onClicked: { root.closeWin(modelData); root.closeMenu() } }
+                  MenuBtn { width: parent.bw; sym: "–"; tip: Tr.t("minimize"); onClicked: { root.minimizeWin(modelData); root.closeMenu() } }
+                  MenuBtn { width: parent.bw; sym: root.isMaximized(modelData) ? "❐" : "▢"; tip: Tr.t("maximize/restore"); onClicked: { root.isMaximized(modelData) ? root.unmaximizeWin(modelData) : root.maximizeWin(modelData); root.closeMenu() } }
+                  MenuBtn { width: parent.bw; sym: "✕"; tip: Tr.t("close"); onClicked: { root.closeWin(modelData); root.closeMenu() } }
                 }
                 MouseArea {   // focus / select the window
                   anchors.fill: parent; hoverEnabled: true
@@ -1252,25 +1341,25 @@ ShellRoot {
             Text {   // snap row label
               visible: root.menuItem && root.menuItem.wins.length > 0
               width: parent.width; color: "#77ffffff"; font.pixelSize: 11; horizontalAlignment: Text.AlignLeft; leftPadding: (Where.glassMenus && Where.rtl) ? 0 : (Where.glassMenus ? Where.textX : 0); rightPadding: (Where.glassMenus && Where.rtl) ? Where.textX : 0
-              text: "Snap to zone"
+              text: Tr.t("Snap to zone")
             }
             Flow {   // the zone buttons wrap onto a second line instead of making the panel wider
               visible: root.menuItem && root.menuItem.wins.length > 0
               width: parent.width; spacing: 6
               readonly property real bw: Math.floor((width - 12) / 3)
-              MenuBtn { width: parent.bw; sym: "◧"; tip: "left half"; onClicked: { var t = root.hoveredWin || root.menuItem.wins[0]; root.snapZone(t, "left"); root.closeMenu() } }
-              MenuBtn { width: parent.bw; sym: "◨"; tip: "right half"; onClicked: { var t = root.hoveredWin || root.menuItem.wins[0]; root.snapZone(t, "right"); root.closeMenu() } }
-              MenuBtn { width: parent.bw; sym: "▤"; tip: "top half"; onClicked: { var t = root.hoveredWin || root.menuItem.wins[0]; root.snapZone(t, "top"); root.closeMenu() } }
-              MenuBtn { width: parent.bw; sym: "▥"; tip: "bottom half"; onClicked: { var t = root.hoveredWin || root.menuItem.wins[0]; root.snapZone(t, "bottom"); root.closeMenu() } }
-              MenuBtn { width: parent.bw; sym: "⛶"; tip: "maximize"; onClicked: { var t = root.hoveredWin || root.menuItem.wins[0]; root.snapZone(t, "maximize"); root.closeMenu() } }
-              MenuBtn { width: parent.bw; sym: "↺"; tip: "restore"; onClicked: { var t = root.hoveredWin || root.menuItem.wins[0]; root.snapZone(t, "restore"); root.closeMenu() } }
+              MenuBtn { width: parent.bw; sym: "◧"; tip: Tr.t("left half"); onClicked: { var t = root.hoveredWin || root.menuItem.wins[0]; root.snapZone(t, "left"); root.closeMenu() } }
+              MenuBtn { width: parent.bw; sym: "◨"; tip: Tr.t("right half"); onClicked: { var t = root.hoveredWin || root.menuItem.wins[0]; root.snapZone(t, "right"); root.closeMenu() } }
+              MenuBtn { width: parent.bw; sym: "▤"; tip: Tr.t("top half"); onClicked: { var t = root.hoveredWin || root.menuItem.wins[0]; root.snapZone(t, "top"); root.closeMenu() } }
+              MenuBtn { width: parent.bw; sym: "▥"; tip: Tr.t("bottom half"); onClicked: { var t = root.hoveredWin || root.menuItem.wins[0]; root.snapZone(t, "bottom"); root.closeMenu() } }
+              MenuBtn { width: parent.bw; sym: "⛶"; tip: Tr.t("maximize"); onClicked: { var t = root.hoveredWin || root.menuItem.wins[0]; root.snapZone(t, "maximize"); root.closeMenu() } }
+              MenuBtn { width: parent.bw; sym: "↺"; tip: Tr.t("restore"); onClicked: { var t = root.hoveredWin || root.menuItem.wins[0]; root.snapZone(t, "restore"); root.closeMenu() } }
             }
             Item { width: 1; height: 4; visible: root.menuItem && root.menuItem.wins.length > 0 }
             Row {
               width: parent.width; spacing: 6
               readonly property real bw: Math.floor((width - 6) / 2)
-              MenuBtn { width: parent.bw; sym: root.menuItem && root.menuItem.pinned ? "★" : "☆"; tip: root.menuItem && root.menuItem.pinned ? "unpin" : "pin"; onClicked: { root.settingsCmd([root.menuItem.pinned ? "unpin" : "pin", root.menuItem.id]); root.closeMenu() } }
-              MenuBtn { width: parent.bw; sym: "▶"; tip: "launch new"; onClicked: { if (root.menuItem && root.menuItem.entry) Quickshell.execDetached([root.binDir + "/sd-launch", String(root.menuItem.entry.id)]); root.closeMenu() } }
+              MenuBtn { width: parent.bw; sym: root.menuItem && root.menuItem.pinned ? "★" : "☆"; tip: root.menuItem && root.menuItem.pinned ? Tr.t("unpin") : Tr.t("pin"); onClicked: { root.settingsCmd([root.menuItem.pinned ? "unpin" : "pin", root.menuItem.id]); root.closeMenu() } }
+              MenuBtn { width: parent.bw; sym: "▶"; tip: Tr.t("launch new"); onClicked: { if (root.menuItem && root.menuItem.entry) Quickshell.execDetached([root.binDir + "/sd-launch", String(root.menuItem.entry.id)]); root.closeMenu() } }
             }
             Repeater {   // re-open a dock closed on another monitor
               model: root.closedMonitors()
@@ -1278,7 +1367,7 @@ ShellRoot {
                 required property var modelData
                 width: menuCol.width; height: Math.max(28, sdt.implicitHeight + 14)
                 Rectangle { anchors.fill: parent; radius: 8; color: "#1c1f2b"; border.color: "#33ffffff"; border.width: 1 }
-                Text { id: sdt; textFormat: Text.PlainText; anchors { verticalCenter: parent.verticalCenter; left: parent.left; leftMargin: 10; right: parent.right; rightMargin: 8 } wrapMode: Text.Wrap; maximumLineCount: 2; elide: Text.ElideRight; horizontalAlignment: Text.AlignLeft; color: "#ffffff"; font.pixelSize: 12; text: "Show dock on " + modelData }
+                Text { id: sdt; textFormat: Text.PlainText; anchors { verticalCenter: parent.verticalCenter; left: parent.left; leftMargin: 10; right: parent.right; rightMargin: 8 } wrapMode: Text.Wrap; maximumLineCount: 2; elide: Text.ElideRight; horizontalAlignment: Text.AlignLeft; color: "#ffffff"; font.pixelSize: 12; text: Tr.t("Show dock on ") + modelData }
                 MouseArea { anchors.fill: parent; onClicked: { root.openDock(modelData); root.closeMenu() } }
               }
             }
@@ -1364,16 +1453,23 @@ ShellRoot {
   // put the layout the owner asked SnapDock to remember back in place once at start (does nothing when nothing is remembered or nothing drifted)
   Cmd { id: dispEnsure; root: root; tag: "displays-ensure"; onDone: function(d, ok) { if (ok && d && d.changed && d.changed.length) root.log("displays: " + JSON.stringify(d.changed)) } }
   Timer { interval: 6000; running: true; onTriggered: dispEnsure.run(["sd-displays", "ensure"]) }
+  // a screen plugged in / out, or Hyprland reloading its config (a theme change does that), can move the screens back to where the config puts them:
+  // three seconds after the last such event the remembered layout for exactly this set of screens is put back (only screens that drifted; nothing when
+  // the Displays card is open and being edited). One cheap read of the screen list when nothing drifted.
+  Timer { id: dispEnsureAgain; interval: 3000; onTriggered: if (!displaysCard.open && !displaysCard.pend) dispEnsure.run(["sd-displays", "ensure"]) }
+  Connections { target: Hyprland; function onRawEvent(ev) { if (["monitoradded", "monitoraddedv2", "monitorremoved", "monitorremovedv2", "configreloaded"].indexOf(ev.name) >= 0) dispEnsureAgain.restart() } }
   CalcCard { id: calcCard; root: root }
   NotesCard { id: notesCard; root: root }
   CalendarCard { id: calendarCard; root: root }
   WallpaperCard { id: wallCard; root: root }
   ScreensaverCard { id: saverCard; root: root }
+  ThemesCard { id: themesCard; root: root }
   TvCard { id: tvCard; root: root }
   LanMouseCard { id: lanMouseCard; root: root }
   HelpCard { id: helpCard; root: root }
   Widgets { id: widgets; root: root }
   ClockCard { id: clockCard; root: root }
+  LooksCard { id: looksCard; root: root }
   FuelCard { id: fuelCard; root: root }
   WeatherCard { id: weatherCard; root: root }
   RadioCard { id: radioCard; root: root }
@@ -1449,13 +1545,19 @@ ShellRoot {
         if (!best) return "nothing minimized"
         hy.restoreWin(best); return "restored"
       }
-      var t = Hyprland.activeToplevel; if (!t || !t.lastIpcObject || t.lastIpcObject.mapped !== true) return "no window"
+      var t = Hyprland.activeToplevel
+      if (!t) {   // right after the dock (re)started no focus event has arrived yet: the compositor's own "most recently focused" window is the one
+        var all = Hyprland.toplevels.values
+        for (var q = 0; q < all.length; q++) { var io = all[q].lastIpcObject; if (io && io.mapped === true && io.focusHistoryID === 0) { t = all[q]; break } }
+      }
+      if (!t || !t.lastIpcObject || t.lastIpcObject.mapped !== true) return "no window"
+      if (/^ws([1-9]|10)$/.test(A)) return hy.sendToSlot(t, "", parseInt(A.substring(2)), root.sendFollow)
       if (A === "min") { hy.minimizeWin(t); return "minimized" }
       if (A === "max") { hy.maximizeWin(t); return "maximized" }
       if (A === "restore") { hy.unmaximizeWin(t); return "restored" }
       if (A === "togglemax") return snapPicker.toggleMax()
       if (zones.indexOf(A) >= 0) { Hyprland.refreshToplevels(); hy.snapZone(t, A, ""); return "snapped " + A }
-      return "unknown action (min max restore togglemax unminimize left right top bottom tl tr bl br third1..3 twothirdsA twothirdsB)"
+      return "unknown action (ws1..ws10 min max restore togglemax unminimize left right top bottom tl tr bl br third1..3 twothirdsA twothirdsB)"
     }
     function snapAddr(addr: string, zone: string): string { var w = snapPicker.findWin(addr); if (!w) return "no window"; Hyprland.refreshToplevels(); hy.snapZone(w, zone, ""); return "snapped " + zone + " on " + (w.monitor ? w.monitor.name : "?") }
     // QA / scripting: snap a window to a zone of a NAMED monitor (empty = the window's own), or pick a layout spot, or send it to another monitor
@@ -1472,6 +1574,15 @@ ShellRoot {
     // QA / scripting for the window-control pill: the same functions the pointer calls
     function winctl(): string { return winCtl.qa.info() }
     function pillGeom(): string { return winCtl.qa.pillGeom() }
+    function winHandles(): string { return winCtl.qa.handles() }
+    function trInfo(): string { return JSON.stringify({ setting: root.language, code: Tr.code, rtl: Tr.rtl, entries: Object.keys(Tr.table).length, sample: Tr.t("Language"), env: Quickshell.env("LANG") }) }
+    function wsStrip(mon: string): string { return winCtl.qa.wsStripAt(mon) }
+    function sendWs(addr: string, mon: string, slot: int, follow: bool): string { var w = snapPicker.findWin(addr); if (!w) return "no window"; return hy.sendToSlot(w, mon, slot, follow) }
+    function winSpot(id: string, idx: int): string { return winCtl.qa.spot(id, idx) }
+    function winSpotKeys(): string { return winCtl.qa.spotKeys() }
+    function winButtons(): string { return winCtl.qa.buttons() }
+    function winHover(addr: string): string { return winCtl.qa.hover(addr) }
+    function snapKeysRegister(): string { registerSnapKeys(); return "ok" }
     function pickerGeom(mon: string): string { return winCtl.pickerGeomJson(mon) }
     function winctlDo(what: string, a: string, b: int): string {
       if (what === "layout") return winCtl.pickLayout(a, b)
@@ -1584,8 +1695,23 @@ ShellRoot {
     // QA: record both edges of the active pill on every frame for `ms` milliseconds (read it with glideTraceGet). Measures the spring in place.
     function glideTrace(ms: int): string { root.glideSamples = []; glideRec.t0 = Date.now(); glideRec.dur = Math.max(100, Math.min(4000, ms)); glideRec.running = true; return "tracing" }
     function glideTraceGet(): string { return JSON.stringify(root.glideSamples) }
-    function waveInfo(): string {
-      var w = root.dockWin; if (!w) return "{}"
+    // QA: where the icons REALLY are right now (the live layout, not the lens's remembered one): [{x centre, w}] in dock-face pixels, plus how many cells the lens has
+    function rowGeomOn(mon: string): string {
+      var w = root.dockWin
+      if (mon !== "") { w = null; for (var q = 0; q < root.dockWins.length; q++) if (root.dockWins[q].modelData.name === mon) w = root.dockWins[q] }
+      if (!w) return "{}"
+      var kids = w.rowItem.children, out = []
+      for (var i = 0; i < kids.length; i++) { var it = kids[i]; if (!it.visible || it.width <= 0) continue; out.push({ x: Math.round(w.rowItem.mapToItem(w.face, it.x + it.width / 2, 0).x), w: Math.round(it.width) }) }
+      return JSON.stringify({ cells: out, lensCells: w.lensRef._cells.length, winW: w.width, winX: w.x, sz: w.sz })
+    }
+    function dockOnScreen(mon: string): var { for (var q = 0; q < root.dockWins.length; q++) if (root.dockWins[q].modelData.name === mon) return root.dockWins[q]; return null }
+    function waveAtOn(mon: string, x: int): string { var w = dockOnScreen(mon); if (!w) return "no dock"; w.waveX = x < 0 ? -100000 : x; return "ok" }
+    function glideInfoOn(mon: string): string { var w = dockOnScreen(mon); if (!w) return "{}"; var r = function(p) { return { shown: p.shown, a0: p.a0, a1: p.a1 } }; return JSON.stringify({ active: r(w.glideA), hover: r(w.glideH) }) }
+    function waveInfo(): string { return waveInfoOn("") }
+    function waveInfoOn(mon: string): string {
+      var w = root.dockWin
+      if (mon !== "") { w = null; for (var q = 0; q < root.dockWins.length; q++) if (root.dockWins[q].modelData.name === mon) w = root.dockWins[q] }
+      if (!w) return "{}"
       var L = w.lensRef, out = []
       if (L) for (var i = 0; i < L._cells.length; i++) out.push({ x: Math.round(L._c0[i]), w: Math.round(L._w0[i]), s: Math.round(L.sOf(i) * 1000) / 1000, shift: Math.round(L.xOf(i) * 100) / 100 })
       return JSON.stringify({ cursorX: w.waveX, zoom: root.lensZoom, mode: root.waveMode, moving: L ? L.moving : false, cells: out })
@@ -1670,6 +1796,9 @@ ShellRoot {
       if (name === "launchpad") return JSON.stringify({ open: launchpad.open, cols: launchpad.gridCols, gridH: launchpad.gridHeight, pageH: launchpad.height, tiles: launchpad.apps.length })
       return "{}"
     }
+    function themesShot(path: string): string { return themesCard.qaShot(path) }
+    function themesInfo(): string { return themesCard.qaInfo() }
+    function themesDo(what: string, a: string, b: string): string { return themesCard.qaDo(what, a, b) }
     function displaysShot(path: string): string { return displaysCard.qaShot(path) }
     function displaysInfo(): string { return displaysCard.qaInfo() }
     function displaysDo(what: string, a: string, b: string): string { return displaysCard.qaDo(what, a, b) }

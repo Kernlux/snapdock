@@ -14,7 +14,7 @@ import Quickshell.Io
 Card {
   id: sc
   required property var root
-  title: "Screensavers"; cw: 460; ch: 600
+  title: Tr.t("Screensavers"); cw: 680; ch: 700
 
   property var enabled: []
   property int interval: 10
@@ -80,13 +80,13 @@ Card {
   function menuTest() { var it = ordered.length ? ordered[0] : { id: "", name: "(none)" }; ctx.show(120, 120, it.name, saverEntries(it)) }
   function saverEntries(it) {
     var id = it.id, on = enabled.indexOf(id) >= 0, p = enabled.indexOf(id)
-    return [ { label: "Preview now", disabled: id === "", run: function() { preview(id) } },
-             { label: on ? "Untick (stop using it)" : "Tick (use it)", disabled: id === "", run: function() { toggle(id) } },
+    return [ { label: Tr.t("Preview now"), disabled: id === "", run: function() { preview(id) } },
+             { label: on ? Tr.t("Untick (stop using it)") : Tr.t("Tick (use it)"), disabled: id === "", run: function() { toggle(id) } },
              { sep: true },
-             { label: "Move up", disabled: !(on && p > 0), run: function() { move(id, -1) } },
-             { label: "Move down", disabled: !(on && p >= 0 && p < enabled.length - 1), run: function() { move(id, 1) } },
+             { label: Tr.t("Move up"), disabled: !(on && p > 0), run: function() { move(id, -1) } },
+             { label: Tr.t("Move down"), disabled: !(on && p >= 0 && p < enabled.length - 1), run: function() { move(id, 1) } },
              { sep: true },
-             { label: "Stop the screensaver", run: function() { runner.run(["sd-widgets", "screensaver", "stop"]) } } ] }
+             { label: Tr.t("Stop the screensaver"), run: function() { runner.run(["sd-widgets", "screensaver", "stop"]) } } ] }
   Cmd { id: runner; root: sc.root; tag: "saver-run"
     onDone: function(data, ok) {
       if (!ok || !data || data.ok !== true) { sc.playing = ""; sc.say("That did not work (see the dock log)", true) }
@@ -98,76 +98,46 @@ Card {
     anchors.fill: parent; spacing: 8
 
     Row { spacing: 6
-      Pill { label: "▶  Preview now"; accent: true
+      Pill { label: Tr.t("▶  Preview now"); accent: true
         onClicked: sc.enabled.length ? (runner.run(["sd-widgets", "screensaver", "next"]) ? sc.say("Showing the next ticked one (no lock).", false) : sc.say("Busy, try again in a moment", true))
                                      : (sc.items.length ? sc.preview(sc.items[0].id) : sc.say("No screensaver found", true)) }
-      Pill { label: "■  Stop"; onClicked: if (!runner.run(["sd-widgets", "screensaver", "stop"])) sc.say("Busy, try again in a moment", true) }
+      Pill { label: Tr.t("■  Stop"); onClicked: if (!runner.run(["sd-widgets", "screensaver", "stop"])) sc.say("Busy, try again in a moment", true) }
     }
-    Text { width: parent.width; color: "#99ffffff"; font.pixelSize: 11; wrapMode: Text.Wrap; text: "Tick the ones you like; they take turns in this order." }
 
-    Column {
-      width: parent.width; spacing: 4
-      Repeater {
-        model: sc.ordered
-        delegate: Rectangle {
-          id: row
-          required property var modelData
-          readonly property bool on: sc.enabled.indexOf(modelData.id) >= 0
-          readonly property int pos: sc.enabled.indexOf(modelData.id)
-          width: parent.width; height: 48; radius: 10
-          color: on ? "#2a2f66d9" : (rm.containsMouse ? "#18ffffff" : "#0cffffff")
-          border.width: 1; border.color: on ? "#804CC2FF" : "#14ffffff"
-          MouseArea { id: rm; anchors.fill: parent; hoverEnabled: true; acceptedButtons: Qt.LeftButton | Qt.RightButton
-            onClicked: function(m) {
-              if (m.button === Qt.RightButton) {
-                sc.menuAt(rm, m.x, m.y, row.modelData.name, sc.saverEntries(row.modelData))
-              } else sc.toggle(row.modelData.id)
-            } }
-          Rectangle { id: box; x: 10; anchors.verticalCenter: parent.verticalCenter; width: 22; height: 22; radius: 7
-            color: row.on ? "#4CC2FF" : "#1affffff"; border.width: row.on ? 0 : 1; border.color: "#40ffffff"
-            Text { anchors.centerIn: parent; visible: row.on; text: "✓"; color: "#0b0e14"; font.pixelSize: 13; font.bold: true } }
-          Rectangle { visible: row.on && sc.enabled.length > 1; x: 38; anchors.verticalCenter: parent.verticalCenter; width: 18; height: 18; radius: 9; color: "#594CC2FF"
-            Text { anchors.centerIn: parent; text: row.pos + 1; color: "#ffffff"; font.pixelSize: 10; font.bold: true } }
-          Column { x: row.on && sc.enabled.length > 1 ? 64 : 42; anchors.verticalCenter: parent.verticalCenter; width: parent.width - x - 112; spacing: 1
-            Text { textFormat: Text.PlainText; width: parent.width; elide: Text.ElideRight; text: row.modelData.name; color: "#ffffff"; font.pixelSize: 13; font.weight: row.on ? Font.DemiBold : Font.Normal }
-            Text { width: parent.width; elide: Text.ElideRight; text: row.modelData.hint || ""; color: "#88ffffff"; font.pixelSize: 11 } }
-          Row { anchors.right: parent.right; anchors.rightMargin: 8; anchors.verticalCenter: parent.verticalCenter; spacing: 4
-            Repeater { model: [{ g: "▲", d: -1 }, { g: "▼", d: 1 }]
-              delegate: Rectangle {
-                required property var modelData
-                visible: row.on && sc.enabled.length > 1
-                readonly property bool can: modelData.d < 0 ? row.pos > 0 : row.pos < sc.enabled.length - 1
-                width: 24; height: 24; radius: 12; color: om.containsMouse && can ? "#33ffffff" : "#14ffffff"; opacity: can ? 1 : 0.3
-                Text { anchors.centerIn: parent; text: modelData.g; color: "#ffffff"; font.pixelSize: 9 }
-                MouseArea { id: om; anchors.fill: parent; hoverEnabled: true; onClicked: if (parent.can) sc.move(row.modelData.id, modelData.d) } } }
-            Rectangle { width: 28; height: 28; radius: 14; color: vm.containsMouse ? "#4CC2FF" : "#1affffff"
-              Text { anchors.centerIn: parent; anchors.horizontalCenterOffset: 1; text: "▶"; color: vm.containsMouse ? "#0b0e14" : "#ffffff"; font.pixelSize: 10 }
-              MouseArea { id: vm; anchors.fill: parent; hoverEnabled: true; onClicked: sc.preview(row.modelData.id) } }
-          }
-        }
-      }
-      Text { visible: sc.items.length === 0; width: parent.width; horizontalAlignment: Text.AlignHCenter; topPadding: 12; bottomPadding: 12
-        text: lister.busy ? "Looking…" : "No screensaver found on this computer"; color: "#77ffffff"; font.pixelSize: 12 }
+    SlideCards {
+      id: slider
+      width: parent.width
+      cardW: 190; tickable: true
+      emptyText: lister.busy ? "Looking…" : "No screensaver found on this computer"
+      model: sc.ordered.map(function(it) {
+        var pal = it.kind === "palette"
+        return { id: it.id, title: it.name, sub: it.hint || "", picture: it.preview || "",
+                 c1: it.c1 || (it.id === "store" ? "#0b0818" : "#101315"), c2: it.c2 || (it.id === "store" ? "#7c3aed" : "#2f6bff"),
+                 marked: pal ? it.current === true : sc.playing === it.id, ticked: sc.enabled.indexOf(it.id) >= 0 } })
+      onTapped: function(it) { sc.preview(it.id); if (String(it.id).indexOf("palette:") === 0) lister.run(["sd-widgets", "screensaver", "list"]) }
+      onTicked: function(it) { sc.toggle(it.id) }
     }
+    Text { width: parent.width; color: "#88ffffff"; font.pixelSize: 11; wrapMode: Text.Wrap
+      text: sc.items.length + " found. Tap one to see it now (it never locks your screen). A Ribbons card also sets the Store screensaver's colours. The round tick = take part in the turns." }
 
     Rectangle { width: parent.width; height: 1; color: "#22ffffff" }
 
-    Text { text: "Start after the computer sits idle for"; color: "#aaffffff"; font.pixelSize: 12 }
+    Text { text: Tr.t("Start after the computer sits idle for"); color: "#aaffffff"; font.pixelSize: 12 }
     Flow { width: parent.width; spacing: 4
       Repeater { model: [1, 2, 5, 10, 15, 30]
         delegate: Pill { required property int modelData; height: 24; label: modelData + " min"; accent: sc.idle === modelData; onClicked: sc.setIdle(modelData) } } }
-    Text { text: "Change to the next one every"; color: "#aaffffff"; font.pixelSize: 12 }
+    Text { text: Tr.t("Change to the next one every"); color: "#aaffffff"; font.pixelSize: 12 }
     Flow { width: parent.width; spacing: 4
       Repeater { model: [{ m: 1, l: "1 min" }, { m: 5, l: "5 min" }, { m: 10, l: "10 min" }, { m: 30, l: "30 min" }, { m: 60, l: "1 hour" }]
         delegate: Pill { required property var modelData; height: 24; label: modelData.l; accent: sc.interval === modelData.m; onClicked: sc.setS("screensaver.interval", modelData.m) } } }
 
     Item { width: parent.width; height: 24
-      Text { anchors.verticalCenter: parent.verticalCenter; text: "Take turns between the ticked ones"; color: "#ffffff"; font.pixelSize: 13 }
+      Text { anchors.verticalCenter: parent.verticalCenter; text: Tr.t("Take turns between the ticked ones"); color: "#ffffff"; font.pixelSize: 13 }
       Rectangle { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; width: 38; height: 22; radius: 11; color: sc.rotate ? "#4CC2FF" : "#38ffffff"
         Rectangle { width: 18; height: 18; radius: 9; y: 2; x: sc.rotate ? parent.width - width - 2 : 2; color: "#ffffff"; Behavior on x { NumberAnimation { duration: 120 } } }
         MouseArea { anchors.fill: parent; onClicked: sc.setS("screensaver.rotate", !sc.rotate) } } }
     Text { width: parent.width; wrapMode: Text.Wrap; color: "#88ffffff"; font.pixelSize: 11
-      text: "Rotation runs from Omarchy's idle timer — SnapDock does not watch idle time. The idle wait is passed on to the Omarchy Store screensaver; automatic turn-taking between savers is not wired yet, so these choices are only saved." }
+      text: Tr.t("Rotation runs from Omarchy's idle timer — SnapDock does not watch idle time. The idle wait is passed on to the Omarchy Store screensaver; automatic turn-taking between savers is not wired yet, so these choices are only saved.") }
     Text { visible: sc.msg !== ""; width: parent.width; wrapMode: Text.Wrap; font.pixelSize: 11; color: sc.msgBad ? "#ff8080" : "#99ffffff"; text: sc.msg }
   }
 }

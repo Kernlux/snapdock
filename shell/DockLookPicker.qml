@@ -7,6 +7,7 @@ Item {
   required property var root
   property real tw: 138
   property real th: 44
+  property bool family: false            // true: a tap sets dock AND menus together (glassFamily); false: the dock look only (Settings > Dock look)
   readonly property var looks: [ { id: "classic", name: "Classic" }, { id: "glassA", name: "Glass A: arch" }, { id: "glassB", name: "Glass B: lamp" },
                                  { id: "glassC", name: "Glass C: ring" }, { id: "wave", name: "WAVE: neon line" } ]
   readonly property var moreLooks: [ { id: "glassD", name: "Glass D: bubble" }, { id: "neon", name: "Neon ring" } ]
@@ -30,14 +31,14 @@ Item {
           source: Qt.resolvedUrl("looks/" + t.modelData.id + ".png") }
         Text { textFormat: Text.PlainText; x: 4; width: parent.width - 8; y: dp.th + 12; horizontalAlignment: Text.AlignHCenter; elide: Text.ElideRight; text: t.modelData.name
           color: "#ffffff"; font.pixelSize: 12; font.weight: Font.DemiBold }
-        Text { x: 4; width: parent.width - 8; y: dp.th + 28; horizontalAlignment: Text.AlignHCenter; text: t.sel ? "In use" : "Use this"
+        Text { x: 4; width: parent.width - 8; y: dp.th + 28; elide: Text.ElideRight; horizontalAlignment: Text.AlignHCenter; text: t.sel ? Tr.t("In use") : Tr.t("Use this")
           color: t.sel ? "#7fb6ff" : "#88ffffff"; font.pixelSize: 11 }
         MouseArea { id: ma; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-          onClicked: dp.root.settingsCmd(["set", "dockStyle", t.modelData.id]) }
+          onClicked: dp.root.settingsCmd(["set", dp.family ? "glassFamily" : "dockStyle", t.modelData.id]) }
       }
       }
     }
-    Text { text: "More looks"; color: "#99ffffff"; font.pixelSize: 12; font.weight: Font.DemiBold; topPadding: 4 }
+    Text { text: Tr.t("More looks"); color: "#99ffffff"; font.pixelSize: 12; font.weight: Font.DemiBold; topPadding: 4 }
     Flow {
       width: parent.width; spacing: 10
       Repeater { model: dp.moreLooks
@@ -53,10 +54,10 @@ Item {
           source: Qt.resolvedUrl("looks/" + t.modelData.id + ".png") }
         Text { textFormat: Text.PlainText; x: 4; width: parent.width - 8; y: dp.th + 12; horizontalAlignment: Text.AlignHCenter; elide: Text.ElideRight; text: t.modelData.name
           color: "#ffffff"; font.pixelSize: 12; font.weight: Font.DemiBold }
-        Text { x: 4; width: parent.width - 8; y: dp.th + 28; horizontalAlignment: Text.AlignHCenter; text: t.sel ? "In use" : "Use this"
+        Text { x: 4; width: parent.width - 8; y: dp.th + 28; elide: Text.ElideRight; horizontalAlignment: Text.AlignHCenter; text: t.sel ? Tr.t("In use") : Tr.t("Use this")
           color: t.sel ? "#7fb6ff" : "#88ffffff"; font.pixelSize: 11 }
         MouseArea { id: ma; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-          onClicked: dp.root.settingsCmd(["set", "dockStyle", t.modelData.id]) }
+          onClicked: dp.root.settingsCmd(["set", dp.family ? "glassFamily" : "dockStyle", t.modelData.id]) }
       }
       }
     }

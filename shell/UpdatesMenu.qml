@@ -43,11 +43,11 @@ Item {
       id: col
       Component.onCompleted: um.col0 = col
       x: 8; y: 8; width: parent.width - 16; spacing: 4
-      Text { text: "Updates"; color: "#ffffff"; font.pixelSize: 13; font.weight: Font.DemiBold; leftPadding: 4 }
-      Text { visible: !!d && !!d.problem && !d.ok; text: "Last check did not finish (offline?). Showing nothing."; color: "#99ffffff"; font.pixelSize: 11; leftPadding: 4; width: parent.width; wrapMode: Text.Wrap }
+      Text { text: Tr.t("Updates"); color: "#ffffff"; font.pixelSize: 13; font.weight: Font.DemiBold; leftPadding: 4 }
+      Text { visible: !!d && !!d.problem && !d.ok; text: Tr.t("Last check did not finish (offline?). Showing nothing."); color: "#99ffffff"; font.pixelSize: 11; leftPadding: 4; width: parent.width; wrapMode: Text.Wrap }
 
       Repeater {
-        model: [ { id: "store", title: "Omarchy Store update" }, { id: "apps", title: "App updates" }, { id: "system", title: "Omarchy system updates" } ]
+        model: [ { id: "store", title: Tr.t("Omarchy Store update") }, { id: "apps", title: Tr.t("App updates") }, { id: "system", title: Tr.t("Omarchy system updates") } ]
         delegate: Column {
           id: row
           required property var modelData
@@ -72,7 +72,7 @@ Item {
               z: 2
               anchors { left: parent.left; leftMargin: Where.glassMenus ? Where.textX : 10; bottom: parent.bottom; bottomMargin: 8 }
               width: 84; height: 26; radius: 13; color: chkMa.containsMouse ? "#3a4a6a" : "#2b3142"
-              Text { anchors.centerIn: parent; text: "Check now"; color: "#fff"; font.pixelSize: 11 }
+              Text { anchors.centerIn: parent; text: Tr.t("Check now"); color: "#fff"; font.pixelSize: 11 }
               MouseArea { id: chkMa; anchors.fill: parent; hoverEnabled: true; onClicked: um.root.checkUpdatesGroup(row.modelData.id) }
             }
             MouseArea { id: rowMa; anchors.fill: parent; hoverEnabled: true
@@ -91,7 +91,7 @@ Item {
             Text {
               visible: row.modelData.id === "system"
               width: col.width - 12; leftPadding: 10; wrapMode: Text.Wrap; color: "#ffcf8a"; font.pixelSize: 11
-              text: "SnapDock does not install updates. To update Omarchy, run it yourself in a terminal: omarchy-update"
+              text: Tr.t("SnapDock does not install updates. To update Omarchy, run it yourself in a terminal: omarchy-update")
             }
           }
         }
@@ -102,11 +102,11 @@ Item {
         width: parent.width; spacing: 6
         Rectangle { width: parent.width; height: Math.max(30, t1.implicitHeight + 14); radius: 15; color: allMa.containsMouse ? "#3a4a6a" : "#2b3142"
           Text { id: t1; anchors { verticalCenter: parent.verticalCenter; left: parent.left; right: parent.right; leftMargin: 10; rightMargin: 10 } horizontalAlignment: Text.AlignHCenter; wrapMode: Text.Wrap; maximumLineCount: 2; elide: Text.ElideRight
-            text: (um.root && um.root.updChecking) ? "Checking…" : "Check all now"; color: "#fff"; font.pixelSize: 12 }
+            text: (um.root && um.root.updChecking) ? Tr.t("Checking…") : Tr.t("Check all now"); color: "#fff"; font.pixelSize: 12 }
           MouseArea { id: allMa; anchors.fill: parent; hoverEnabled: true; onClicked: um.root.checkUpdatesGroup("") } }
         Rectangle { width: parent.width; height: Math.max(30, t2.implicitHeight + 14); radius: 15; color: opMa.containsMouse ? "#2f6bff" : "#2457d6"
           Text { id: t2; anchors { verticalCenter: parent.verticalCenter; left: parent.left; right: parent.right; leftMargin: 10; rightMargin: 10 } horizontalAlignment: Text.AlignHCenter; wrapMode: Text.Wrap; maximumLineCount: 2; elide: Text.ElideRight
-            text: "Open the Store"; color: "#fff"; font.pixelSize: 12 }
+            text: Tr.t("Open the Store"); color: "#fff"; font.pixelSize: 12 }
           MouseArea { id: opMa; anchors.fill: parent; hoverEnabled: true; onClicked: um.root.openStoreUpdates() } }
       }
     }

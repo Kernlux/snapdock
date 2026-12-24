@@ -27,7 +27,7 @@ Item {
         ClockFace { size: 52; style: t.modelData.id; h24: cp.root.clock24h; now: cp.root.wid.now; x: (t.width - width) / 2; y: 10 }
         Text { textFormat: Text.PlainText; x: 4; width: parent.width - 8; y: cp.tile - 22; horizontalAlignment: Text.AlignHCenter; elide: Text.ElideRight; text: t.modelData.name
           color: "#ffffff"; font.pixelSize: 12; font.weight: Font.DemiBold }
-        Text { x: 4; width: parent.width - 8; y: cp.tile - 6; horizontalAlignment: Text.AlignHCenter; elide: Text.ElideRight; text: t.sel ? "In use" : "Use this"
+        Text { x: 4; width: parent.width - 8; y: cp.tile - 6; horizontalAlignment: Text.AlignHCenter; elide: Text.ElideRight; text: t.sel ? Tr.t("In use") : Tr.t("Use this")
           color: t.sel ? "#7fb6ff" : "#88ffffff"; font.pixelSize: 11 }
         MouseArea { id: ma; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
           onClicked: cp.root.settingsCmd(["set", "clock.style", t.modelData.id]) }

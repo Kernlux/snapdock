@@ -13,7 +13,7 @@ import Quickshell.Io
 Card {
   id: wc
   required property var root
-  title: "Wallpapers"; cw: 470; ch: 560
+  title: Tr.t("Wallpapers"); cw: 470; ch: 560
 
   property bool slideshow: false
   property int interval: 15
@@ -78,13 +78,13 @@ Card {
   function say(m, bad) { msg = m; msgBad = bad }
   function menuTest() { var p = pics.count > 0 ? pics.get(0) : { path: "", name: "(none)" }; ctx.show(120, 120, p.name || "picture", wallEntries(p.path || "")) }
   function wallEntries(path) { return [
-                  { label: "Set as wallpaper", disabled: path === "", run: function() { act(["set", path]) } },
-                  { label: "Show in Files", disabled: path === "", run: function() { Quickshell.execDetached([wc.root.binDir + "/sd-launch", "--path", path.replace(/\/[^\/]*$/, "")]) } },
-                  { label: "Copy file path", disabled: path === "", run: function() { Quickshell.execDetached(["wl-copy", path]) } },
+                  { label: Tr.t("Set as wallpaper"), disabled: path === "", run: function() { act(["set", path]) } },
+                  { label: Tr.t("Show in Files"), disabled: path === "", run: function() { Quickshell.execDetached([wc.root.binDir + "/sd-launch", "--path", path.replace(/\/[^\/]*$/, "")]) } },
+                  { label: Tr.t("Copy file path"), disabled: path === "", run: function() { Quickshell.execDetached(["wl-copy", path]) } },
                   { sep: true },
-                  { label: "Next picture", sub: "›", run: function() { act(["next"]) } },
-                  { label: "Random picture", sub: "⤨", run: function() { act(["random"]) } },
-                  { label: "Add a picture…", run: function() { act(["add"]) } } ] }
+                  { label: Tr.t("Next picture"), sub: "›", run: function() { act(["next"]) } },
+                  { label: Tr.t("Random picture"), sub: "⤨", run: function() { act(["random"]) } },
+                  { label: Tr.t("Add a picture…"), run: function() { act(["add"]) } } ] }
   function act(args) { if (!actor.run(["sd-widgets", "wallpaper"].concat(args))) say("Busy, try again in a moment", true) }
   function gotThumb(path, thumb) {
     for (var i = 0; i < pics.count; i++) if (pics.get(i).path === path) { pics.setProperty(i, "thumbSrc", "file://" + thumb); return }
@@ -123,12 +123,13 @@ Card {
     anchors.fill: parent; spacing: 10
 
     Text { width: parent.width; elide: Text.ElideRight; color: "#99ffffff"; font.pixelSize: 12
-      text: wc.curName ? "Now showing: " + wc.curName : "Pictures from your Omarchy theme and your own" }
+      text: wc.curName ? "Now showing: " + wc.curName : Tr.t("Pictures from your Omarchy theme and your own") }
 
     Row { spacing: 6
-      Pill { label: "Next ›"; accent: true; onClicked: wc.act(["next"]) }
-      Pill { label: "Random ⤨"; onClicked: wc.act(["random"]) }
-      Pill { label: "Add image…"; onClicked: { if (!adder.run(["sd-widgets", "wallpaper", "add"])) wc.say("Busy, try again in a moment", true); else wc.say("Choose a picture in the window that opens…", false) } }
+      Pill { label: Tr.t("All themes ›"); onClicked: wc.root.toggleCard("themes", Where.screenName) }
+      Pill { label: Tr.t("Next ›"); accent: true; onClicked: wc.act(["next"]) }
+      Pill { label: Tr.t("Random ⤨"); onClicked: wc.act(["random"]) }
+      Pill { label: Tr.t("Add image…"); onClicked: { if (!adder.run(["sd-widgets", "wallpaper", "add"])) wc.say("Busy, try again in a moment", true); else wc.say("Choose a picture in the window that opens…", false) } }
     }
 
     // thumbnails
@@ -179,7 +180,7 @@ Card {
             } }
         }
       }
-      Text { visible: pics.count === 0; anchors.centerIn: parent; text: lister.busy ? "Loading…" : "No pictures found yet"; color: "#77ffffff"; font.pixelSize: 12 }
+      Text { visible: pics.count === 0; anchors.centerIn: parent; text: lister.busy ? Tr.t("Loading…") : Tr.t("No pictures found yet"); color: "#77ffffff"; font.pixelSize: 12 }
     }
 
     // add by path
@@ -189,9 +190,9 @@ Card {
         TextInput { id: pathField; anchors.fill: parent; anchors.leftMargin: 8; anchors.rightMargin: 8; verticalAlignment: TextInput.AlignVCenter
           color: "#ffffff"; font.pixelSize: 12; clip: true; selectByMouse: true
           onAccepted: addBtn.clicked()
-          Text { visible: pathField.text === "" && !pathField.activeFocus; anchors.verticalCenter: parent.verticalCenter; text: "…or type the path of a picture"; color: "#55ffffff"; font.pixelSize: 12 } }
+          Text { visible: pathField.text === "" && !pathField.activeFocus; anchors.verticalCenter: parent.verticalCenter; text: Tr.t("…or type the path of a picture"); color: "#55ffffff"; font.pixelSize: 12 } }
       }
-      Pill { id: addBtn; label: "Add"; onClicked: {
+      Pill { id: addBtn; label: Tr.t("Add"); onClicked: {
         var p = pathField.text.trim()
         if (p === "") { wc.say("Type a path first", true); return }
         if (!adder.run(["sd-widgets", "wallpaper", "add", p])) wc.say("Busy, try again in a moment", true) } }
@@ -201,7 +202,7 @@ Card {
 
     // slideshow
     Item { width: parent.width; height: 24
-      Text { anchors.verticalCenter: parent.verticalCenter; text: "Slideshow"; color: "#ffffff"; font.pixelSize: 13 }
+      Text { anchors.verticalCenter: parent.verticalCenter; text: Tr.t("Slideshow"); color: "#ffffff"; font.pixelSize: 13 }
       Rectangle { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; width: 38; height: 22; radius: 11
         color: wc.slideshow ? "#4CC2FF" : "#38ffffff"
         Rectangle { width: 18; height: 18; radius: 9; y: 2; x: wc.slideshow ? parent.width - width - 2 : 2; color: "#ffffff"
@@ -209,7 +210,7 @@ Card {
         MouseArea { anchors.fill: parent; onClicked: wc.setS("wallpaper.slideshow", !wc.slideshow) } }
     }
     Flow { visible: wc.slideshow; width: parent.width; spacing: 4
-      Text { text: "Change every"; color: "#99ffffff"; font.pixelSize: 12; height: 24; verticalAlignment: Text.AlignVCenter; rightPadding: 4 }
+      Text { text: Tr.t("Change every"); color: "#99ffffff"; font.pixelSize: 12; height: 24; verticalAlignment: Text.AlignVCenter; rightPadding: 4 }
       Repeater { model: [{ m: 1, l: "1 min" }, { m: 5, l: "5 min" }, { m: 15, l: "15 min" }, { m: 30, l: "30 min" }, { m: 60, l: "1 hour" }, { m: 1440, l: "Every day" }]
         delegate: Pill { required property var modelData; height: 24; label: modelData.l; accent: wc.interval === modelData.m; onClicked: wc.setS("wallpaper.interval", modelData.m) } }
     }

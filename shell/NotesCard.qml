@@ -10,7 +10,7 @@ import Quickshell.Io
 Card {
   id: nc
   required property var root
-  title: "Notes"
+  title: Tr.t("Notes")
   cw: 400; ch: 480
 
   // ------------------------------------------------------------ the store
@@ -108,18 +108,18 @@ Card {
 
   function menuTest() { var n = notes.length ? notes[0] : null; ctx.show(120, 120, n ? titleOf(n) : "Notes", noteEntries(n)) }
   function noteEntries(n) {
-    if (!n) return [ { label: "New note", run: function() { newNote() } } ]
-    return [ { label: "Open", run: function() { openNote(n.id) } },
-             { label: n.pinned ? "Unpin from the desktop" : "Pin to the desktop", run: function() { pin(n.id, !n.pinned) } },
+    if (!n) return [ { label: Tr.t("New note"), run: function() { newNote() } } ]
+    return [ { label: Tr.t("Open"), run: function() { openNote(n.id) } },
+             { label: n.pinned ? Tr.t("Unpin from the desktop") : Tr.t("Pin to the desktop"), run: function() { pin(n.id, !n.pinned) } },
              { sep: true },
-             { label: "Colour: yellow", run: function() { setColor(n.id, "yellow") } },
-             { label: "Colour: pink", run: function() { setColor(n.id, "pink") } },
-             { label: "Colour: blue", run: function() { setColor(n.id, "blue") } },
-             { label: "Colour: green", run: function() { setColor(n.id, "green") } },
-             { label: "Colour: purple", run: function() { setColor(n.id, "purple") } },
+             { label: Tr.t("Colour: yellow"), run: function() { setColor(n.id, "yellow") } },
+             { label: Tr.t("Colour: pink"), run: function() { setColor(n.id, "pink") } },
+             { label: Tr.t("Colour: blue"), run: function() { setColor(n.id, "blue") } },
+             { label: Tr.t("Colour: green"), run: function() { setColor(n.id, "green") } },
+             { label: Tr.t("Colour: purple"), run: function() { setColor(n.id, "purple") } },
              { sep: true },
-             { label: "Copy text", run: function() { Quickshell.execDetached(["wl-copy", n.text || ""]) } },
-             { label: "Delete note", danger: true, run: function() { remove(n.id) } } ] }
+             { label: Tr.t("Copy text"), run: function() { Quickshell.execDetached(["wl-copy", n.text || ""]) } },
+             { label: Tr.t("Delete note"), danger: true, run: function() { remove(n.id) } } ] }
   function openNote(id) {
     flush()
     confirmDelete = false
@@ -152,7 +152,7 @@ Card {
       id: newBtn
       width: newLabel.implicitWidth + 24; height: 30; radius: 15
       color: nm.containsMouse ? "#6fd0ff" : "#4CC2FF"
-      Text { id: newLabel; anchors.centerIn: parent; text: "+ New note"; color: "#0b1220"; font.pixelSize: 12; font.weight: Font.DemiBold }
+      Text { id: newLabel; anchors.centerIn: parent; text: Tr.t("+ New note"); color: "#0b1220"; font.pixelSize: 12; font.weight: Font.DemiBold }
       MouseArea { id: nm; anchors.fill: parent; hoverEnabled: true; onClicked: nc.newNote() }
     }
     Flickable {
@@ -173,12 +173,12 @@ Card {
             Column {
               x: 28; anchors.verticalCenter: parent.verticalCenter; width: parent.width - 28 - 84; spacing: 2
               Text { textFormat: Text.PlainText; width: parent.width; elide: Text.ElideRight; text: nc.titleOf(rowItem.modelData); color: "#ffffff"; font.pixelSize: 13; font.weight: Font.DemiBold }
-              Text { width: parent.width; elide: Text.ElideRight; text: nc.previewOf(rowItem.modelData) || "Nothing written yet"; color: "#88ffffff"; font.pixelSize: 11 }
+              Text { width: parent.width; elide: Text.ElideRight; text: nc.previewOf(rowItem.modelData) || Tr.t("Nothing written yet"); color: "#88ffffff"; font.pixelSize: 11 }
             }
             Column {
               anchors.right: parent.right; anchors.rightMargin: 12; anchors.verticalCenter: parent.verticalCenter; spacing: 3
               Text { anchors.right: parent.right; text: nc.whenOf(rowItem.modelData); color: "#80ffffff"; font.pixelSize: 10 }
-              Text { anchors.right: parent.right; visible: rowItem.modelData.pinned === true; text: "pinned"; color: "#4CC2FF"; font.pixelSize: 10 }
+              Text { anchors.right: parent.right; visible: rowItem.modelData.pinned === true; text: Tr.t("pinned"); color: "#4CC2FF"; font.pixelSize: 10 }
             }
             MouseArea { id: rm2; anchors.fill: parent; hoverEnabled: true; acceptedButtons: Qt.LeftButton | Qt.RightButton
               onClicked: function(m) {
@@ -191,7 +191,7 @@ Card {
         Text {
           visible: nc.loaded && nc.notes.length === 0
           width: listCol.width; wrapMode: Text.WordWrap; horizontalAlignment: Text.AlignHCenter; topPadding: 60
-          text: "No notes yet. Click New note to write one."
+          text: Tr.t("No notes yet. Click New note to write one.")
           color: "#88ffffff"; font.pixelSize: 12
         }
       }
@@ -205,11 +205,11 @@ Card {
     Item {
       id: edHeader
       width: parent.width; height: 30
-      MenuBtn { id: backBtn; sym: "‹"; tip: "back"; onClicked: nc.back() }
+      MenuBtn { id: backBtn; sym: "‹"; tip: Tr.t("back"); onClicked: nc.back() }
       Text { x: 38; anchors.verticalCenter: parent.verticalCenter; width: parent.width - 38 - 70; elide: Text.ElideRight
              text: nc.note ? nc.titleOf(nc.note) : ""; color: "#ffffff"; font.pixelSize: 14; font.weight: Font.DemiBold }
       Text { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
-             text: nc.dirty ? "Saving…" : "Saved"; color: "#80ffffff"; font.pixelSize: 10 }
+             text: nc.dirty ? Tr.t("Saving…") : Tr.t("Saved"); color: "#80ffffff"; font.pixelSize: 10 }
     }
     Rectangle {
       id: paper
@@ -233,7 +233,7 @@ Card {
           onCursorRectangleChanged: flick.follow(cursorRectangle)
           onTextChanged: if (!nc.loadingText && nc.editing) { nc.dirty = true; saveLater.restart() }
           Keys.onEscapePressed: nc.back()
-          Text { visible: !editor.text; text: "Write here. The first line is the title."; color: "#732a2410"; font.pixelSize: 14 }
+          Text { visible: !editor.text; text: Tr.t("Write here. The first line is the title."); color: "#732a2410"; font.pixelSize: 14 }
         }
       }
     }
@@ -261,11 +261,11 @@ Card {
         anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; spacing: 6
         Pill {
           readonly property bool on: nc.note ? nc.note.pinned === true : false
-          label: on ? "Take off desktop" : "Pin to desktop"; accent: on
+          label: on ? Tr.t("Take off desktop") : Tr.t("Pin to desktop"); accent: on
           onClicked: if (nc.editing) { nc.flush(); nc.pin(nc.editing, !on) }
         }
         Pill {
-          label: nc.confirmDelete ? "Really delete?" : "Delete"
+          label: nc.confirmDelete ? Tr.t("Really delete?") : Tr.t("Delete")
           onClicked: nc.deleteCurrent()
           Rectangle { anchors.fill: parent; radius: 8; color: "#a0ff4d4d"; visible: nc.confirmDelete; z: -1 }
         }

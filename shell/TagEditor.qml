@@ -5,7 +5,7 @@ import QtQuick
 Column {
   id: te
   property string title: ""
-  property string placeholder: "Type and press Enter"
+  property string placeholder: Tr.t("Type and press Enter")
   property var items: []                 // what is chosen now (strings)
   property var labels: ({})              // optional: id -> text to show on the chip
   property var suggestions: []           // [{ id, label }] tap to add
@@ -47,7 +47,7 @@ Column {
     Rectangle {   // the Enter button, for touch screens
       anchors { right: parent.right; rightMargin: 4; verticalCenter: parent.verticalCenter }
       width: 44; height: 22; radius: 11; color: "#2457d6"; opacity: inp.text.trim() !== "" ? 1 : 0.4
-      Text { anchors.centerIn: parent; text: te.searchMode ? "Find" : "Add"; color: "#fff"; font.pixelSize: 11 }
+      Text { anchors.centerIn: parent; text: te.searchMode ? Tr.t("Find") : "Add"; color: "#fff"; font.pixelSize: 11 }
       MouseArea { anchors.fill: parent; onClicked: inp.accepted() }
     }
   }

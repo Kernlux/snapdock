@@ -9,7 +9,7 @@ import Quickshell.Io
 Card {
   id: cal
   required property var root
-  title: "Calendar"
+  title: Tr.t("Calendar")
   cw: 360; ch: 520
 
   property bool mondayFirst: true
@@ -48,12 +48,12 @@ Card {
 
   function menuTest() { ctx.show(120, 120, "Calendar", calEntries()) }
   function calEntries() { return [
-                { label: "Go to today", run: function() { goToday() } },
-                { label: "Previous month", run: function() { step(-1) } },
-                { label: "Next month", run: function() { step(1) } },
+                { label: Tr.t("Go to today"), run: function() { goToday() } },
+                { label: Tr.t("Previous month"), run: function() { step(-1) } },
+                { label: Tr.t("Next month"), run: function() { step(1) } },
                 { sep: true },
-                { label: "Week starts on Monday", sub: mondayFirst ? "✓" : "", run: function() { setWeekStart("monday") } },
-                { label: "Week starts on Sunday", sub: mondayFirst ? "" : "✓", run: function() { setWeekStart("sunday") } } ] }
+                { label: Tr.t("Week starts on Monday"), sub: mondayFirst ? "✓" : "", run: function() { setWeekStart("monday") } },
+                { label: Tr.t("Week starts on Sunday"), sub: mondayFirst ? "" : "✓", run: function() { setWeekStart("sunday") } } ] }
   function step(n) { var d = new Date(year, month + n, 1); year = d.getFullYear(); month = d.getMonth() }
   function goToday() { today = new Date(); year = today.getFullYear(); month = today.getMonth() }
   function setWeekStart(v) {
@@ -99,7 +99,7 @@ Card {
           border.width: 1; border.color: isToday ? "#40ffffff" : "#14ffffff"
           Column {
             anchors.centerIn: parent; spacing: 1
-            Text { anchors.horizontalCenter: parent.horizontalCenter; text: isToday ? "Today" : Qt.formatDate(modelData, "ddd"); color: isToday ? "#0b1220" : "#99ffffff"; font.pixelSize: 9; font.capitalization: Font.AllUppercase }
+            Text { anchors.horizontalCenter: parent.horizontalCenter; text: isToday ? Tr.t("Today") : Qt.formatDate(modelData, "ddd"); color: isToday ? "#0b1220" : "#99ffffff"; font.pixelSize: 9; font.capitalization: Font.AllUppercase }
             Text { anchors.horizontalCenter: parent.horizontalCenter; text: modelData.getDate(); color: isToday ? "#0b1220" : "#ffffff"; font.pixelSize: 16; font.weight: Font.DemiBold }
           }
           MouseArea { id: um; anchors.fill: parent; hoverEnabled: true; onClicked: { cal.year = modelData.getFullYear(); cal.month = modelData.getMonth() } }
@@ -116,9 +116,9 @@ Card {
         text: Qt.formatDate(new Date(cal.year, cal.month, 1), "MMMM yyyy"); color: "#ffffff"; font.pixelSize: 15; font.weight: Font.DemiBold }
       Row {
         anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; spacing: 6
-        Pill { label: "Today"; accent: !cal.viewingToday; onClicked: cal.goToday() }
-        MenuBtn { width: 28; height: 28; sym: "‹"; tip: "previous month"; onClicked: cal.step(-1) }
-        MenuBtn { width: 28; height: 28; sym: "›"; tip: "next month"; onClicked: cal.step(1) }
+        Pill { label: Tr.t("Today"); accent: !cal.viewingToday; onClicked: cal.goToday() }
+        MenuBtn { width: 28; height: 28; sym: "‹"; tip: Tr.t("previous month"); onClicked: cal.step(-1) }
+        MenuBtn { width: 28; height: 28; sym: "›"; tip: Tr.t("next month"); onClicked: cal.step(1) }
       }
     }
 
@@ -164,13 +164,13 @@ Card {
       Text {
         anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
         color: "#99ffffff"; font.pixelSize: 12
-        text: cal.alarmCount < 0 ? "Alarms: n/a" : (cal.alarmCount === 0 ? "No alarms" : cal.alarmsOn + " of " + cal.alarmCount + (cal.alarmCount === 1 ? " alarm on" : " alarms on"))
+        text: cal.alarmCount < 0 ? Tr.t("Alarms: n/a") : (cal.alarmCount === 0 ? Tr.t("No alarms") : cal.alarmsOn + " of " + cal.alarmCount + (cal.alarmCount === 1 ? " alarm on" : " alarms on"))
       }
       Row {
         anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; spacing: 4
-        Text { anchors.verticalCenter: parent.verticalCenter; text: "Week starts"; color: "#99ffffff"; font.pixelSize: 11; rightPadding: 4 }
-        Pill { label: "Mon"; accent: cal.mondayFirst; onClicked: cal.setWeekStart("monday") }
-        Pill { label: "Sun"; accent: !cal.mondayFirst; onClicked: cal.setWeekStart("sunday") }
+        Text { anchors.verticalCenter: parent.verticalCenter; text: Tr.t("Week starts"); color: "#99ffffff"; font.pixelSize: 11; rightPadding: 4 }
+        Pill { label: Tr.t("Mon"); accent: cal.mondayFirst; onClicked: cal.setWeekStart("monday") }
+        Pill { label: Tr.t("Sun"); accent: !cal.mondayFirst; onClicked: cal.setWeekStart("sunday") }
       }
     }
   }

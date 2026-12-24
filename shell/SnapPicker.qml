@@ -154,7 +154,7 @@ Scope {
         x: sp.nextRect ? sp.nextRect.x - hl.modelData.x + 6 : 0; y: sp.nextRect ? sp.nextRect.y - hl.modelData.y + 6 : 0
         width: sp.nextRect ? sp.nextRect.w - 12 : 0; height: sp.nextRect ? sp.nextRect.h - 12 : 0
         radius: 14; color: "#224cc2ff"; border.color: "#cc4cc2ff"; border.width: 2
-        Text { anchors.centerIn: parent; text: "Pick a window for this spot"; color: "#cceef2fb"; font.pixelSize: 16; visible: parent.width > 260 }
+        Text { anchors.centerIn: parent; text: Tr.t("Pick a window for this spot"); color: "#cceef2fb"; font.pixelSize: 16; visible: parent.width > 260 }
       }
     }
   }
@@ -178,13 +178,16 @@ Scope {
       width: Math.max(grid.implicitWidth, 420) + 36
       height: head.height + (sp.stage === 0 ? grid.implicitHeight : assistCol.implicitHeight) + 44
       radius: 18; color: "#f012141c"; border.color: "#33ffffff"; border.width: 1
-      HoverHandler { id: cardHover; onHoveredChanged: if (!hovered) leaveTimer.restart(); else leaveTimer.stop() }
+      HoverHandler { id: cardHover; onHoveredChanged: { if (!hovered) leaveTimer.restart(); else { leaveTimer.stop(); idleClose.stop() } } }
+      // opened by the top-edge strip but never pointed at: put it away by itself (it used to stay and cover the window handles below it)
+      Timer { id: idleClose; interval: 2800; onTriggered: if (!cardHover.hovered) sp.close() }
+      Connections { target: sp; function onOpenChanged() { if (sp.open) idleClose.restart(); else idleClose.stop() } }
       Timer { id: leaveTimer; interval: 700; onTriggered: sp.close() }
 
       Column {
         id: head
         x: 18; y: 14; spacing: 2
-        Text { text: sp.stage === 0 ? "Snap layouts" : "Snap assist"; color: "#eef2fb"; font.pixelSize: 15; font.bold: true
+        Text { text: sp.stage === 0 ? Tr.t("Snap layouts") : Tr.t("Snap assist"); color: "#eef2fb"; font.pixelSize: 15; font.bold: true
                MouseArea { anchors.fill: parent; onDoubleClicked: { sp.toggleMax(); sp.close() } } }
         Text {
           width: card.width - 36; wrapMode: Text.Wrap; font.pixelSize: 11
@@ -247,8 +250,8 @@ Scope {
         }
         Row {
           spacing: 14
-          Row { spacing: 5; Rectangle { width: 10; height: 10; radius: 2; color: "#2f6bff"; anchors.verticalCenter: parent.verticalCenter } Text { text: "already placed"; color: "#8d97ad"; font.pixelSize: 11 } }
-          Row { spacing: 5; Rectangle { width: 10; height: 10; radius: 2; color: "#4cc2ff"; anchors.verticalCenter: parent.verticalCenter } Text { text: "this spot"; color: "#8d97ad"; font.pixelSize: 11 } }
+          Row { spacing: 5; Rectangle { width: 10; height: 10; radius: 2; color: "#2f6bff"; anchors.verticalCenter: parent.verticalCenter } Text { text: Tr.t("already placed"); color: "#8d97ad"; font.pixelSize: 11 } }
+          Row { spacing: 5; Rectangle { width: 10; height: 10; radius: 2; color: "#4cc2ff"; anchors.verticalCenter: parent.verticalCenter } Text { text: Tr.t("this spot"); color: "#8d97ad"; font.pixelSize: 11 } }
         }
         Flow {
           width: card.width - 36; spacing: 8
@@ -266,15 +269,15 @@ Scope {
                 live: false
               }
               Rectangle { x: 6; y: 6; width: parent.width - 12; height: 84; radius: 6; color: "#12141b"; visible: !shot.hasContent
-                Text { textFormat: Text.PlainText; anchors.centerIn: parent; text: (wcard.modelData.wayland ? wcard.modelData.wayland.appId : "") || "window"; color: "#6b7691"; font.pixelSize: 11 } }
-              Text { textFormat: Text.PlainText; x: 8; y: 94; width: parent.width - 16; elide: Text.ElideRight; text: wcard.modelData.title || "(untitled)"; color: "#eef2fb"; font.pixelSize: 11 }
+                Text { textFormat: Text.PlainText; anchors.centerIn: parent; text: (wcard.modelData.wayland ? wcard.modelData.wayland.appId : "") || Tr.t("window"); color: "#6b7691"; font.pixelSize: 11 } }
+              Text { textFormat: Text.PlainText; x: 8; y: 94; width: parent.width - 16; elide: Text.ElideRight; text: wcard.modelData.title || Tr.t("(untitled)"); color: "#eef2fb"; font.pixelSize: 11 }
               Text { textFormat: Text.PlainText; x: 8; y: 110; width: parent.width - 16; elide: Text.ElideRight; text: wcard.modelData.wayland ? wcard.modelData.wayland.appId : ""; color: "#a3adc4"; font.pixelSize: 9 }
               MouseArea { id: wm; anchors.fill: parent; hoverEnabled: true; onClicked: sp.assist(wcard.modelData) }
             }
           }
           Rectangle {
             width: 70; height: 44; radius: 10; color: sk.containsMouse ? "#2b3550" : "transparent"; border.color: "#2b3142"
-            Text { anchors.centerIn: parent; text: "Skip"; color: "#c7cfe0"; font.pixelSize: 12 }
+            Text { anchors.centerIn: parent; text: Tr.t("Skip"); color: "#c7cfe0"; font.pixelSize: 12 }
             MouseArea { id: sk; anchors.fill: parent; hoverEnabled: true; onClicked: sp.skipSpot() }
           }
         }

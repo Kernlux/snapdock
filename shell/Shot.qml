@@ -225,7 +225,7 @@ Scope {
   // ================================================================ the card
   Card {
     id: card
-    title: shot.rec ? "Screen recording" : "Screenshot"
+    title: shot.rec ? Tr.t("Screen recording") : Tr.t("Screenshot")
     cw: 466
     ch: shot.rec ? 300 : 248
     onOpenChanged: if (open) { shot.refreshRecording(); keys.forceActiveFocus() }
@@ -285,13 +285,13 @@ Scope {
         spacing: 10
         Repeater {
           model: shot.rec ? [
-            { mode: "full", label: "Full screen", pic: "full" },
-            { mode: "area", label: "Area", pic: "area" }
+            { mode: "full", label: Tr.t("Full screen"), pic: "full" },
+            { mode: "area", label: Tr.t("Area"), pic: "area" }
           ] : [
-            { mode: "area", label: "Area", pic: "area" },
-            { mode: "window", label: "Window", pic: "window" },
-            { mode: "full", label: "Full screen", pic: "full" },
-            { mode: "timer", label: "In 3 seconds", pic: "timer" }
+            { mode: "area", label: Tr.t("Area"), pic: "area" },
+            { mode: "window", label: Tr.t("Window"), pic: "window" },
+            { mode: "full", label: Tr.t("Full screen"), pic: "full" },
+            { mode: "timer", label: Tr.t("In 3 seconds"), pic: "timer" }
           ]
           delegate: Rectangle {
             required property var modelData
@@ -351,8 +351,8 @@ Scope {
           Rectangle { anchors.verticalCenter: parent.verticalCenter; width: 22; height: 22; radius: 4; color: "#ffffff" }
           Column {
             anchors.verticalCenter: parent.verticalCenter; spacing: 2
-            Text { text: shot.stopping ? "Saving..." : "Stop recording"; color: "#ffffff"; font.pixelSize: 15; font.weight: Font.DemiBold }
-            Text { text: "Recording now  -  the dock camera has a red dot"; color: Qt.alpha("#ffffff", 0.85); font.pixelSize: 12 }
+            Text { text: shot.stopping ? Tr.t("Saving...") : Tr.t("Stop recording"); color: "#ffffff"; font.pixelSize: 15; font.weight: Font.DemiBold }
+            Text { text: Tr.t("Recording now  -  the dock camera has a red dot"); color: Qt.alpha("#ffffff", 0.85); font.pixelSize: 12 }
           }
         }
         MouseArea { id: stopm; anchors.fill: parent; hoverEnabled: true; onClicked: shot.stopRecording() }
@@ -388,7 +388,7 @@ Scope {
 
       Text {
         width: parent.width; elide: Text.ElideRight
-        text: shot.rec ? "Videos are saved in Videos. Click the red dot on the dock to stop."
+        text: shot.rec ? Tr.t("Videos are saved in Videos. Click the red dot on the dock to stop.")
                        : "Every screenshot is copied (Ctrl + V) and saved in Pictures."
         color: Qt.alpha("#ffffff", 0.6); font.pixelSize: 12
       }

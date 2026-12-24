@@ -10,7 +10,7 @@ import Quickshell.Io
 Card {
   id: cc
   required property var root
-  title: "Calculator"
+  title: Tr.t("Calculator")
   cw: 344; ch: sci ? 704 : 596
 
   property bool sci: false
@@ -28,11 +28,11 @@ Card {
 
   function menuTest() { ctx.show(120, 120, "Calculator", calcEntries()) }
   function calcEntries() { return [
-            { label: "Copy the result", disabled: !hasWlCopy, run: function() { copyResult() } },
-            { label: "Copy the expression", disabled: expr === "" || !hasWlCopy, run: function() { Quickshell.execDetached(["wl-copy", expr]) } },
+            { label: Tr.t("Copy the result"), disabled: !hasWlCopy, run: function() { copyResult() } },
+            { label: Tr.t("Copy the expression"), disabled: expr === "" || !hasWlCopy, run: function() { Quickshell.execDetached(["wl-copy", expr]) } },
             { sep: true },
-            { label: "Clear", run: function() { expr = "" } },
-            { label: "History: clear all", disabled: history.length === 0, run: function() { history = [] } } ] }
+            { label: Tr.t("Clear"), run: function() { expr = "" } },
+            { label: Tr.t("History: clear all"), disabled: history.length === 0, run: function() { history = [] } } ] }
   function fail(msg, incomplete) { throw { calc: true, msg: msg, incomplete: incomplete === true } }
 
   function tokenize(src) {
@@ -286,11 +286,11 @@ Card {
     // mode row
     Row {
       spacing: 6
-      Pill { label: "Basic"; accent: !cc.sci; onClicked: cc.sci = false }
-      Pill { label: "Scientific"; accent: cc.sci; onClicked: cc.sci = true }
+      Pill { label: Tr.t("Basic"); accent: !cc.sci; onClicked: cc.sci = false }
+      Pill { label: Tr.t("Scientific"); accent: cc.sci; onClicked: cc.sci = true }
       Item { width: 12; height: 1 }
-      Pill { visible: cc.sci; label: "Deg"; accent: cc.deg; onClicked: cc.deg = true }
-      Pill { visible: cc.sci; label: "Rad"; accent: !cc.deg; onClicked: cc.deg = false }
+      Pill { visible: cc.sci; label: Tr.t("Deg"); accent: cc.deg; onClicked: cc.deg = true }
+      Pill { visible: cc.sci; label: Tr.t("Rad"); accent: !cc.deg; onClicked: cc.deg = false }
     }
 
     // display
@@ -315,7 +315,7 @@ Card {
       Pill {
         visible: cc.hasWlCopy
         anchors { left: parent.left; bottom: parent.bottom; margins: 8 }
-        height: 22; label: cc.copied !== "" ? "Copied" : "Copy"
+        height: 22; label: cc.copied !== "" ? Tr.t("Copied") : Tr.t("Copy")
         onClicked: cc.copyResult()
       }
     }
@@ -323,7 +323,7 @@ Card {
     // history
     Column {
       width: parent.width; spacing: 1
-      Text { visible: cc.history.length === 0; text: "History: last 5 results appear here"; color: "#66ffffff"; font.pixelSize: 11 }
+      Text { visible: cc.history.length === 0; text: Tr.t("History: last 5 results appear here"); color: "#66ffffff"; font.pixelSize: 11 }
       Repeater {
         model: cc.history
         delegate: Rectangle {
@@ -336,10 +336,10 @@ Card {
             onClicked: function(m) {
               if (m.button !== Qt.RightButton) { cc.useHistory(index); return }
               cc.menuAt(hm, m.x, m.y, cc.pretty(modelData.expr) + " = " + modelData.result, [
-                { label: "Use this result", run: function() { cc.useHistory(index) } },
-                { label: "Copy result", run: function() { Quickshell.execDetached(["wl-copy", String(modelData.result)]) } },
-                { label: "Copy expression", run: function() { Quickshell.execDetached(["wl-copy", String(modelData.expr)]) } },
-                { label: "Remove from history", danger: true, run: function() { cc.history = cc.history.filter(function(h, i) { return i !== index }) } }
+                { label: Tr.t("Use this result"), run: function() { cc.useHistory(index) } },
+                { label: Tr.t("Copy result"), run: function() { Quickshell.execDetached(["wl-copy", String(modelData.result)]) } },
+                { label: Tr.t("Copy expression"), run: function() { Quickshell.execDetached(["wl-copy", String(modelData.expr)]) } },
+                { label: Tr.t("Remove from history"), danger: true, run: function() { cc.history = cc.history.filter(function(h, i) { return i !== index }) } }
               ])
             } }
         }

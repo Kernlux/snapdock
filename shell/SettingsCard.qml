@@ -9,7 +9,7 @@ import Quickshell.Io
 Card {
   id: sc
   required property var root
-  title: pickKind === "" ? "Settings" : ({ crypto: "Choose your coins", stocks: "Choose your stocks", flights: "Choose your flights", sports: "Choose your leagues and teams" })[pickKind]
+  title: pickKind === "" ? Tr.t("Settings") : ({ crypto: Tr.t("Choose your coins"), stocks: Tr.t("Choose your stocks"), flights: Tr.t("Choose your flights"), sports: Tr.t("Choose your leagues and teams") })[pickKind]
   property string pickKind: ""
   onOpenChanged: if (!open) pickKind = ""
   cw: 460
@@ -20,81 +20,94 @@ Card {
   // rows: kind = toggle | choice | action | info ; key = settings.json key ; kw = extra search words
   property alias flick: fl            // (QA: lets a test scroll the list)
   readonly property var sections: [
-    { id: "screens", title: "Screens & looks", rows: [
-      { kind: "clockfaces", label: "Clock face", key: "clock.style", kw: "time watch clock face style analog digital flip minimal neon classic aqua crystal ring picture" },
-      { kind: "action", label: "Wallpapers", sub: "change the background, slideshow", card: "wallpaper", kw: "background picture theme" },
-      { kind: "action", label: "Screensavers", sub: "pick which ones play and when", card: "saver", kw: "idle sleep moon" },
-      { kind: "action", label: "Rabbit Ears", sub: "free live TV (its own app)", card: "rabbit-ears", kw: "television watch tv live" },
-      { kind: "action", label: "1UP Radio", sub: "stations, now playing", card: "radio", kw: "music" },
-      { kind: "toggle", label: "Animations", sub: "turn off to keep every icon still (older GPUs)", key: "animations", def: true, kw: "motion reduce still" },
-      { kind: "toggle", label: "Update bubble on the Omarchy Store icon", sub: "a red number only when something is waiting: Store, your apps, Omarchy. Never installs anything", key: "updatesBadge", def: true, kw: "update notification bubble badge count store pacman aur" },
-      { kind: "toggle", label: "Count all system updates too", sub: "adds every waiting pacman update to the Omarchy system line (default: Omarchy's own only)", key: "updatesIncludeSystem", def: false, kw: "update include system pacman all packages" },
-      { kind: "choice", label: "Check for updates every", key: "updatesHours", def: 6, options: [ { v: 1, t: "1 h" }, { v: 6, t: "6 h" }, { v: 12, t: "12 h" }, { v: 24, t: "24 h" } ], kw: "update interval hours how often" },
-      { kind: "choice", label: "Dock wave", key: "wave", def: "normal", options: [ { v: "off", t: "Off" }, { v: "subtle", t: "Subtle" }, { v: "normal", t: "Normal" }, { v: "strong", t: "Strong" } ], kw: "wave lift bounce mac magnification smooth animation dock" },
-      { kind: "choice", label: "Menus slide out of the dock", key: "menus", def: "off", options: [ { v: "off", t: "Off" }, { v: "slide", t: "Slide" } ], kw: "menu card popup slide out spring animation dock motion" },
-      { kind: "choice", label: "Glass family (menus and dock together)", key: "glassFamily", def: "classic", options: [ { v: "classic", t: "Classic" }, { v: "glassA", t: "A" }, { v: "glassB", t: "B" }, { v: "glassC", t: "C" }, { v: "wave", t: "Wave" }, { v: "glassD", t: "D" }, { v: "neon", t: "Neon ring" } ], kw: "neon outline glass family menus dock together arch lamp ring bubble look style" },
-      { kind: "docklooks", label: "Dock look", key: "dockStyle", kw: "wave neon line outline dock look style focused app highlight container glass arch lamp ring bubble white picture" },
-      { kind: "choice", label: "Menu look", key: "menuStyle", def: "classic", options: [ { v: "classic", t: "Classic" }, { v: "glassA", t: "Glass A" }, { v: "glassB", t: "Glass B" }, { v: "glassC", t: "Glass C" } ], kw: "menu card popup glass classic arch lamp ring look material translucent glide highlight rim" },
-      { kind: "choice", label: "Gliding highlight", key: "glide", def: "off", options: [ { v: "off", t: "Off" }, { v: "tab", t: "Tab" }, { v: "plate", t: "Plate" } ], kw: "glide liquid tab pill highlight active focus hover slide animation dock" },
-      { kind: "choice", label: "Expand handle (show names)", key: "expand", def: "off", options: [ { v: "off", t: "Off" }, { v: "on", t: "On" } ], kw: "expand collapse names labels sidebar handle dock grow" },
-      { kind: "choice", label: "Dock material", key: "glass", def: "off", options: [ { v: "off", t: "Default" }, { v: "cobalt", t: "Cobalt" }, { v: "smoke", t: "Smoke" } ], kw: "glass material blue frosted translucent look dock" },
-      { kind: "choice", label: "Light mode", key: "lite", def: "auto", options: [ { v: "auto", t: "Automatic" }, { v: "on", t: "On" }, { v: "off", t: "Off" } ], kw: "old slow weak computer gpu memory low power performance lite" },
+    { id: "screens", title: Tr.t("Screens & looks"), rows: [
+      { kind: "docklooks", family: true, label: Tr.t("Looks: dock + menus together"), kw: "looks look dock menu menus wave glass a b c d neon ring classic picture pictures style theme keep classic back to classic family" },
+      { kind: "language", label: Tr.t("Language"), kw: "language languages translate english deutsch espanol francais arabic japanese chinese translation idioma sprache langue" },
+      { kind: "clockfaces", label: Tr.t("Clock face"), key: "clock.style", kw: "time watch clock face style analog digital flip minimal neon classic aqua crystal ring picture" },
+      { kind: "action", label: Tr.t("Themes"), sub: Tr.t("every theme on this computer, big pictures, tap to use"), card: "themes", kw: "theme themes colour color omarchy selector switch all installed" },
+      { kind: "action", label: Tr.t("Screens: arrange up / down, align"), sub: Tr.t("move a screen up or down so the mouse crosses on one line; portrait + landscape"), card: "displays", kw: "screens monitors arrange align up down portrait landscape middle tops mouse crosses layout" },
+      { kind: "action", label: Tr.t("Wallpapers"), sub: Tr.t("this theme's pictures, slideshow"), card: "wallpaper", kw: "background picture theme" },
+      { kind: "action", label: Tr.t("Screensavers"), sub: Tr.t("pick which ones play and when"), card: "saver", kw: "idle sleep moon" },
+      { kind: "action", label: Tr.t("Rabbit Ears"), sub: Tr.t("free live TV (its own app)"), card: "rabbit-ears", kw: "television watch tv live" },
+      { kind: "action", label: Tr.t("1UP Radio"), sub: Tr.t("stations, now playing"), card: "radio", kw: "music" },
+      { kind: "toggle", label: Tr.t("Animations"), sub: Tr.t("turn off to keep every icon still (older GPUs)"), key: "animations", def: true, kw: "motion reduce still" },
+      { kind: "toggle", label: Tr.t("Update bubble on the Omarchy Store icon"), sub: Tr.t("a red number only when something is waiting: Store, your apps, Omarchy. Never installs anything"), key: "updatesBadge", def: true, kw: "update notification bubble badge count store pacman aur" },
+      { kind: "toggle", label: Tr.t("Count all system updates too"), sub: Tr.t("adds every waiting pacman update to the Omarchy system line (default: Omarchy's own only)"), key: "updatesIncludeSystem", def: false, kw: "update include system pacman all packages" },
+      { kind: "choice", label: Tr.t("Check for updates every"), key: "updatesHours", def: 6, options: [ { v: 1, t: "1 h" }, { v: 6, t: "6 h" }, { v: 12, t: "12 h" }, { v: 24, t: "24 h" } ], kw: "update interval hours how often" },
+      { kind: "choice", label: Tr.t("Dock wave"), key: "wave", def: "normal", options: [ { v: "off", t: Tr.t("Off") }, { v: "subtle", t: Tr.t("Subtle") }, { v: "normal", t: Tr.t("Normal") }, { v: "strong", t: Tr.t("Strong") } ], kw: "wave lift bounce mac magnification smooth animation dock" },
+      { kind: "choice", label: Tr.t("Menus slide out of the dock"), key: "menus", def: "off", options: [ { v: "off", t: Tr.t("Off") }, { v: "slide", t: Tr.t("Slide") } ], kw: "menu card popup slide out spring animation dock motion" },
+      { kind: "info", label: Tr.t("Fine-tuning (advanced): the rows below change the dock and the menus one by one. The pictures above set both together."), kw: "advanced fine tuning dock menu separately" },
+      { kind: "choice", label: Tr.t("Glass family (menus and dock together)"), key: "glassFamily", def: "classic", options: [ { v: "classic", t: Tr.t("Classic") }, { v: "glassA", t: "A" }, { v: "glassB", t: "B" }, { v: "glassC", t: "C" }, { v: "wave", t: Tr.t("Wave") }, { v: "glassD", t: "D" }, { v: "neon", t: Tr.t("Neon ring") } ], kw: "neon outline glass family menus dock together arch lamp ring bubble look style" },
+      { kind: "docklooks", family: false, label: Tr.t("Dock look only (advanced)"), key: "dockStyle", kw: "wave neon line outline dock look style focused app highlight container glass arch lamp ring bubble white picture" },
+      { kind: "choice", label: Tr.t("Menu look"), key: "menuStyle", def: "classic", options: [ { v: "classic", t: Tr.t("Classic") }, { v: "glassA", t: Tr.t("Glass A") }, { v: "glassB", t: Tr.t("Glass B") }, { v: "glassC", t: Tr.t("Glass C") } ], kw: "menu card popup glass classic arch lamp ring look material translucent glide highlight rim" },
+      { kind: "choice", label: Tr.t("Gliding highlight"), key: "glide", def: "off", options: [ { v: "off", t: Tr.t("Off") }, { v: "tab", t: Tr.t("Tab") }, { v: "plate", t: Tr.t("Plate") } ], kw: "glide liquid tab pill highlight active focus hover slide animation dock" },
+      { kind: "choice", label: Tr.t("Expand handle (show names)"), key: "expand", def: "off", options: [ { v: "off", t: Tr.t("Off") }, { v: "on", t: "On" } ], kw: "expand collapse names labels sidebar handle dock grow" },
+      { kind: "choice", label: Tr.t("Dock material"), key: "glass", def: "off", options: [ { v: "off", t: Tr.t("Default") }, { v: "cobalt", t: Tr.t("Cobalt") }, { v: "smoke", t: Tr.t("Smoke") } ], kw: "glass material blue frosted translucent look dock" },
+      { kind: "choice", label: Tr.t("Light mode"), key: "lite", def: "auto", options: [ { v: "auto", t: Tr.t("Automatic") }, { v: "on", t: "On" }, { v: "off", t: Tr.t("Off") } ], kw: "old slow weak computer gpu memory low power performance lite" },
       { kind: "info", label: sc.liteLine, kw: "light mode old slow weak computer" },
-      { kind: "toggle", label: "Voice search", sub: "hold the microphone in Search and speak (needs the speech engine; off by default)", key: "voice", def: false, kw: "microphone speak dictate whisper" },
+      { kind: "toggle", label: Tr.t("Voice search"), sub: Tr.t("hold the microphone in Search and speak (needs the speech engine; off by default)"), key: "voice", def: false, kw: "microphone speak dictate whisper" },
       { kind: "info", label: sc.voiceLine, kw: "voice microphone speech engine model" },
-      { kind: "voiceengine", label: "Voice engine", kw: "voice cloud local groq openai private engine typing" },
-      { kind: "keybox", tool: "sd-voice", label: "Voice key", kw: "voice key cloud groq openai paste" },
-      { kind: "action", label: "Test how fast voice is here", sub: "a 3-second clip, on this computer only; nothing is sent", cmd: ["%BIN%/sd-voice", "speedtest"], kw: "voice speed slow test" },
-      { kind: "action", label: "Help & guide", sub: "short how-tos for every feature; works offline", card: "help", kw: "help guide how to manual question" },
-      { kind: "toggle", label: "Help helper (AI)", sub: "optional: answers questions from the guide using your own key; off by default", key: "helper", def: false, kw: "ai assistant chatgpt groq ollama key" },
-      { kind: "info", label: "The helper sends your question and a few guide paragraphs to the provider you choose, only after you press Send each time. No key is included with SnapDock: paste your own below, or use Ollama on this computer (nothing leaves it).", kw: "helper privacy key" },
-      { kind: "keybox", label: "Helper key", kw: "key api paste openai groq ollama provider" },
-      { kind: "action", label: "Download the speech model", sub: "74 MB from huggingface.co, checked against its published checksum before use", cmd: ["%BIN%/sd-voice", "fetch-model"], kw: "voice download model whisper" }
+      { kind: "voiceengine", label: Tr.t("Voice engine"), kw: "voice cloud local groq openai private engine typing" },
+      { kind: "keybox", tool: "sd-voice", label: Tr.t("Voice key"), kw: "voice key cloud groq openai paste" },
+      { kind: "action", label: Tr.t("Test how fast voice is here"), sub: Tr.t("a 3-second clip, on this computer only; nothing is sent"), cmd: ["%BIN%/sd-voice", "speedtest"], kw: "voice speed slow test" },
+      { kind: "action", label: Tr.t("Help & guide"), sub: Tr.t("short how-tos for every feature; works offline"), card: "help", kw: "help guide how to manual question" },
+      { kind: "toggle", label: Tr.t("Help helper (AI)"), sub: Tr.t("optional: answers questions from the guide using your own key; off by default"), key: "helper", def: false, kw: "ai assistant chatgpt groq ollama key" },
+      { kind: "info", label: Tr.t("The helper sends your question and a few guide paragraphs to the provider you choose, only after you press Send each time. No key is included with SnapDock: paste your own below, or use Ollama on this computer (nothing leaves it)."), kw: "helper privacy key" },
+      { kind: "keybox", label: Tr.t("Helper key"), kw: "key api paste openai groq ollama provider" },
+      { kind: "action", label: Tr.t("Download the speech model"), sub: Tr.t("74 MB from huggingface.co, checked against its published checksum before use"), cmd: ["%BIN%/sd-voice", "fetch-model"], kw: "voice download model whisper" }
     ] },
-    { id: "bar", title: "Top bar", rows: [
-      { kind: "toggle", label: "Use the SnapDock top bar", sub: "the SnapDock bar on screen; switch off and it is gone", key: "bar", def: false, kw: "top bar panel status waybar replace" },
-      { kind: "toggle", label: "Replace the Omarchy bar", sub: "off (default): your Omarchy bar and all its plugins stay; on: only the SnapDock bar shows (the Omarchy bar returns by itself the moment ours stops)", key: "hideStockBar", def: false, kw: "stock omarchy bar hide plugin two bars replace" },
-      { kind: "barlooks", label: "Look", kw: "bar look style design islands edge-less glass strip a b c theme" },
-      { kind: "barapps", label: "Apps in the bar", kw: "bar apps icons pinned launch shortcuts add" },
-      { kind: "bartools", label: "Dock tools in the bar", kw: "bar fuel gauge ai gas meter calendar calculator notes radio tv wallpaper screenshot tools widgets dock items add" },
-      { kind: "info", label: "Safe by design: if the SnapDock bar ever stops or freezes, the stock Omarchy bar comes back on its own within seconds.", kw: "safe fallback stock crash" }
+    { id: "bar", title: Tr.t("Top bar"), rows: [
+      { kind: "action", label: Tr.t("Use SnapDock Bar (all my plugins)"), sub: Tr.t("a full Omarchy bar plugin made from your Omarchy's own bar: every plugin you use loads as before; SnapDock's separate bar goes off"), cmd: ["%BIN%/snapdock", "omarchy-bar", "install"], kw: "snapdock bar omarchy bar replace plugins one bar two bars widgets host all plugins refresh update" },
+      { kind: "action", label: Tr.t("Go back to Omarchy's built-in bar"), sub: Tr.t("nothing is deleted; Omarchy also does this by itself if SnapDock Bar ever fails to load"), cmd: ["%BIN%/snapdock", "omarchy-bar", "remove"], kw: "omarchy bar reset built-in stock back" },
+      { kind: "info", label: Tr.t("SnapDock Bar runs INSIDE Omarchy's shell as a bar plugin, so Omarchy Store, voxtype, the tray and any number of other plugins are hosted exactly as on the stock bar, and Omarchy's own layout (omarchy bar move / put) still rules. After an Omarchy update press the first button again to refresh it."), kw: "safe fallback stock crash inside shell plugin" },
+      { kind: "action", label: Tr.t("Bar look: clear"), sub: Tr.t("no background (Omarchy's own bar setting)"), cmd: ["omarchy", "bar", "background", "none"], kw: "bar look background clear transparent none style a" },
+      { kind: "action", label: Tr.t("Bar look: glass"), sub: Tr.t("see-through, blurred behind"), cmd: ["omarchy", "bar", "background", "glassy"], kw: "bar look background glass glassy blur style b" },
+      { kind: "action", label: Tr.t("Bar look: solid"), sub: Tr.t("a solid bar"), cmd: ["omarchy", "bar", "background", "opaque"], kw: "bar look background solid opaque style c" },
+      { kind: "toggle", label: Tr.t("Use the SnapDock top bar"), sub: Tr.t("on: SnapDock Bar is your Omarchy bar, with all your plugins. off: Omarchy's own bar again"), key: "bar", def: false, kw: "top bar panel status waybar replace" },
+      { kind: "toggle", label: Tr.t("Hide the Omarchy bar and ALL its plugins"), sub: Tr.t("off (default). on: only the SnapDock bar shows"), key: "hideStockBar", def: false, kw: "stock omarchy bar hide plugin two bars replace" },
+      { kind: "barlooks", label: Tr.t("Look"), kw: "bar look style design islands edge-less glass strip a b c theme" },
+      { kind: "barapps", label: Tr.t("Apps in the bar"), kw: "bar apps icons pinned launch shortcuts add" },
+      { kind: "bartools", label: Tr.t("Dock tools in the bar"), kw: "bar fuel gauge ai gas meter calendar calculator notes radio tv wallpaper screenshot tools widgets dock items add" },
+      { kind: "info", label: Tr.t("Safe by design: if the SnapDock bar ever stops or freezes, the stock Omarchy bar comes back on its own within seconds."), kw: "safe fallback stock crash" }
     ] },
-    { id: "scroller", title: "Scroller: scores, prices, flights", rows: [
-      { kind: "deskwidgets", label: "Desktop widgets", kw: "widget desktop box crypto stocks flights sports weather fuel clock scrolling drag" },
-      { kind: "ticker", label: "Scroller", kw: "ticker scores sports nba nfl teams league crypto bitcoin stocks flights airport alerts quiet hours key balldontlie" }
+    { id: "scroller", title: Tr.t("Scroller: scores, prices, flights"), rows: [
+      { kind: "deskwidgets", label: Tr.t("Desktop widgets"), kw: "widget desktop box crypto stocks flights sports weather fuel clock scrolling drag" },
+      { kind: "ticker", label: Tr.t("Scroller"), kw: "ticker scores sports nba nfl teams league crypto bitcoin stocks flights airport alerts quiet hours key balldontlie" }
     ] },
-    { id: "monitors", title: "Monitors & dock", rows: [
-      { kind: "action", label: "Display settings", sub: "resolution, refresh rate, rotation, scale, mirror, arrangement, identify screens", card: "displays", kw: "monitor screen resolution refresh hz rotate rotation portrait scale zoom mirror arrange identify display 4k" },
-      { kind: "dockbuttons", label: "Dock buttons", sub: "Switch any button off", kw: "dock buttons icons hide show remove search launchpad screenshot snap calendar calculator notes radio tv wallpaper screensaver power trash clock weather fuel lock desktop" },
-      { kind: "monitors", label: "Docks and screens", sub: "For each screen: dock on/off, which side, what it shows, and which one is the primary screen", kw: "screen display portrait off on side edge left right top bottom primary secondary move position compact" },
-      { kind: "choice", label: "Icon size", key: "iconSize", def: 60, options: [ { v: 40, t: "Small" }, { v: 48, t: "Medium" }, { v: 60, t: "Large" }, { v: 76, t: "Huge" } ], kw: "big small size bigger smaller" },
-      { kind: "info", label: "This is the default size. Each screen has its own size in the list above. Icons also shrink on their own when a screen is too small for them. Tip: right-click the empty glass of any dock for size, side and settings.", kw: "portrait narrow right click menu" }
+    { id: "monitors", title: Tr.t("Monitors & dock"), rows: [
+      { kind: "toggle", label: Tr.t("Hide the Omarchy dock"), sub: Tr.t("Omarchy's own setting; back when off or SnapDock stops"), key: "hideOmarchyDock", def: false, kw: "omarchy dock sidebar hide suppress remove double dock" },
+      { kind: "action", label: Tr.t("Display settings"), sub: Tr.t("resolution, refresh rate, rotation, scale, mirror, arrangement, identify screens"), card: "displays", kw: "monitor screen resolution refresh hz rotate rotation portrait scale zoom mirror arrange identify display 4k" },
+      { kind: "dockbuttons", label: Tr.t("Dock buttons"), sub: Tr.t("Switch any button off"), kw: "dock buttons icons hide show remove search launchpad screenshot snap calendar calculator notes radio tv wallpaper screensaver power trash clock weather fuel lock desktop" },
+      { kind: "monitors", label: Tr.t("Docks and screens"), sub: Tr.t("For each screen: dock on/off, which side, what it shows, and which one is the primary screen"), kw: "screen display portrait off on side edge left right top bottom primary secondary move position compact" },
+      { kind: "choice", label: Tr.t("Icon size"), key: "iconSize", def: 60, options: [ { v: 40, t: Tr.t("Small") }, { v: 48, t: Tr.t("Medium") }, { v: 60, t: Tr.t("Large") }, { v: 76, t: Tr.t("Huge") } ], kw: "big small size bigger smaller" },
+      { kind: "info", label: Tr.t("This is the default size. Each screen has its own size in the list above. Icons also shrink on their own when a screen is too small for them. Tip: right-click the empty glass of any dock for size, side and settings."), kw: "portrait narrow right click menu" }
     ] },
-    { id: "snap", title: "Snapping & layouts", rows: [
-      { kind: "toggle", label: "Layout panel when dragging", sub: "drag a window to the top edge and pick a layout, like Windows", key: "snapPicker", def: true, kw: "snap layout picker drag top edge windows 11" },
-      { kind: "toggle", label: "Snap assist", sub: "after a snap, choose which window fills each empty spot", key: "snapAssist", def: true, kw: "snap assist fill empty zone windows" },
-      { kind: "toggle", label: "Marquee glow", sub: "a soft light that slowly breathes behind the Marquee Socials icon. Off when animations are off.", key: "marqueeGlow", def: true, kw: "marquee glow pulse light" },
-      { kind: "toggle", label: "Window controls", sub: "a small pill on the focused window: minimize, maximize, layouts; drag it to an edge to snap", key: "winControls", def: true, kw: "window controls snap drag edge pill maximize layout" },
-      { kind: "toggle", label: "New window joins the one on screen", sub: "open a second app and both share the screen, left | right", key: "autoHalves", def: true, kw: "auto halves split tile behind" },
-      { kind: "action", label: "Snap layouts", sub: "halves, thirds, quarters, main + stack — then pick windows", card: "snap", kw: "windows 11 assist picker" },
-      { kind: "action", label: "Custom layouts", sub: "1, 2, 3, 4 zones per screen, or draw your own", card: "zones", kw: "zones fancy columns rows grid" },
-      { kind: "info", label: "Tip: hover the thin bar at the top-centre of a screen, or double-click it to maximise", kw: "top edge" }
+    { id: "snap", title: Tr.t("Snapping & layouts"), rows: [
+      { kind: "toggle", label: Tr.t("Layout panel when dragging"), sub: Tr.t("drag a window to the top edge and pick a layout, like Windows"), key: "snapPicker", def: true, kw: "snap layout picker drag top edge windows 11" },
+      { kind: "toggle", label: Tr.t("Snap assist"), sub: Tr.t("after a snap, choose which window fills each empty spot"), key: "snapAssist", def: true, kw: "snap assist fill empty zone windows" },
+      { kind: "toggle", label: Tr.t("Marquee glow"), sub: Tr.t("a soft light that slowly breathes behind the Marquee Socials icon. Off when animations are off."), key: "marqueeGlow", def: true, kw: "marquee glow pulse light" },
+      { kind: "toggle", label: Tr.t("Window controls on every window"), sub: Tr.t("a slim handle on the top edge of EVERY window; point at it for minimize, maximize, close, snap layouts; drag it to move the window and snap at the edges"), key: "winControls", def: true, kw: "window controls snap drag edge pill handle maximize minimize close layout title bar every window" },
+      { kind: "toggle", label: Tr.t("Snap keys: Ctrl+Alt+1..0, M, N, B"), sub: Tr.t("1 2 3 = thirds, 4 left half, 5 right half, 6 top half, B bottom half, 7 8 9 0 = corners, M maximize / restore, N minimize. Set while SnapDock runs; a key that is already bound is never overridden; no Hyprland file is edited"), key: "snapKeys", def: true, kw: "keyboard shortcut keys snap super alt thirds halves quarters maximize" },
+      { kind: "toggle", label: Tr.t("New window joins the one on screen"), sub: Tr.t("open a second app and both share the screen, left | right"), key: "autoHalves", def: true, kw: "auto halves split tile behind" },
+      { kind: "action", label: Tr.t("Snap layouts"), sub: Tr.t("halves, thirds, quarters, main + stack — then pick windows"), card: "snap", kw: "windows 11 assist picker" },
+      { kind: "action", label: Tr.t("Custom layouts"), sub: Tr.t("1, 2, 3, 4 zones per screen, or draw your own"), card: "zones", kw: "zones fancy columns rows grid" },
+      { kind: "info", label: Tr.t("Tip: hover the thin bar at the top-centre of a screen, or double-click it to maximise"), kw: "top edge" }
     ] },
-    { id: "share", title: "Share mouse & keyboard", rows: [
-      { kind: "action", label: "Share with another computer", sub: "one mouse and keyboard across your Omarchy PCs", card: "lanmouse", kw: "lan mouse synergy kvm" }
+    { id: "share", title: Tr.t("Share mouse & keyboard"), rows: [
+      { kind: "action", label: Tr.t("Share with another computer"), sub: Tr.t("one mouse and keyboard across your Omarchy PCs"), card: "lanmouse", kw: "lan mouse synergy kvm" }
     ] },
-    { id: "clock", title: "Clock & weather", rows: [
-      { kind: "toggle", label: "24-hour clock", key: "clock24h", def: false, kw: "time format" },
-      { kind: "action", label: "Open clock, timer, alarms, world clocks", card: "clock", kw: "alarm countdown timer" },
-      { kind: "action", label: "Calendar", card: "calendar", kw: "month date" },
-      { kind: "action", label: "AI fuel gauge", sub: "which AI account is the main gauge", card: "fuel", kw: "tokens money gas tank" }
+    { id: "clock", title: Tr.t("Clock & weather"), rows: [
+      { kind: "toggle", label: Tr.t("24-hour clock"), key: "clock24h", def: false, kw: "time format" },
+      { kind: "action", label: Tr.t("Open clock, timer, alarms, world clocks"), card: "clock", kw: "alarm countdown timer" },
+      { kind: "action", label: Tr.t("Calendar"), card: "calendar", kw: "month date" },
+      { kind: "action", label: Tr.t("AI fuel gauge"), sub: Tr.t("which AI account is the main gauge"), card: "fuel", kw: "tokens money gas tank" }
     ] },
-    { id: "search", title: "Search & privacy", rows: [
-      { kind: "toggle", label: "Understand what I describe (uses an AI provider)", sub: "off = search stays fully on this computer", key: "searchAi", def: false, kw: "ai natural language privacy" }
+    { id: "search", title: Tr.t("Search & privacy"), rows: [
+      { kind: "toggle", label: Tr.t("Understand what I describe (uses an AI provider)"), sub: Tr.t("off = search stays fully on this computer"), key: "searchAi", def: false, kw: "ai natural language privacy" }
     ] },
-    { id: "about", title: "About", rows: [
-      { kind: "info", label: "SnapDock 4.0 — no hooks, no root, no background installs", kw: "version security" },
-      { kind: "action", label: "Open the log folder", sub: "if something looks wrong, this is where to look", cmd: ["%BIN%/sd-launch", "--path", "%STATE%"], kw: "debug help" }
+    { id: "about", title: Tr.t("About"), rows: [
+      { kind: "info", label: Tr.t("SnapDock 4.0 — no hooks, no root, no background installs"), kw: "version security" },
+      { kind: "action", label: Tr.t("Open the log folder"), sub: Tr.t("if something looks wrong, this is where to look"), cmd: ["%BIN%/sd-launch", "--path", "%STATE%"], kw: "debug help" }
     ] }
   ]
   function matches(r) {
@@ -115,7 +128,7 @@ Card {
         anchors { fill: parent; leftMargin: 14; rightMargin: 14 }
         verticalAlignment: TextInput.AlignVCenter; color: "#fff"; font.pixelSize: 13
         onTextChanged: sc.query = text
-        Text { anchors.fill: parent; verticalAlignment: Text.AlignVCenter; color: "#66ffffff"; font.pixelSize: 13; text: "Search settings (try: screensaver, portrait, 24-hour)"; visible: q.text === "" }
+        Text { anchors.fill: parent; elide: Text.ElideRight; verticalAlignment: Text.AlignVCenter; color: "#66ffffff"; font.pixelSize: 13; text: Tr.t("Search settings (try: screensaver, portrait, 24-hour)"); visible: q.text === "" }
       }
     }
     Item {
@@ -146,7 +159,7 @@ Card {
               delegate: Loader {
                 required property var modelData
                 width: col.width      // only the width is set here: the row keeps its own height (a height bound to the loaded row made a binding loop that re-laid-out the whole card on every change = the slow scrolling)
-                sourceComponent: modelData.kind === "toggle" ? toggleRow : modelData.kind === "keybox" ? keyRow : modelData.kind === "voiceengine" ? voiceEngineRow : modelData.kind === "choice" ? choiceRow : modelData.kind === "monitors" ? monRow : modelData.kind === "barlooks" ? barLooksRow : modelData.kind === "barapps" ? barAppsRow : modelData.kind === "bartools" ? barToolsRow : modelData.kind === "deskwidgets" ? deskWidgetsRow : modelData.kind === "dockbuttons" ? dockButtonsRow : modelData.kind === "ticker" ? tickerRow : modelData.kind === "action" ? actionRow : modelData.kind === "clockfaces" ? clockFacesRow : modelData.kind === "docklooks" ? dockLooksRow : infoRow
+                sourceComponent: modelData.kind === "toggle" ? toggleRow : modelData.kind === "keybox" ? keyRow : modelData.kind === "voiceengine" ? voiceEngineRow : modelData.kind === "choice" ? choiceRow : modelData.kind === "monitors" ? monRow : modelData.kind === "barlooks" ? barLooksRow : modelData.kind === "barapps" ? barAppsRow : modelData.kind === "bartools" ? barToolsRow : modelData.kind === "deskwidgets" ? deskWidgetsRow : modelData.kind === "dockbuttons" ? dockButtonsRow : modelData.kind === "ticker" ? tickerRow : modelData.kind === "action" ? actionRow : modelData.kind === "clockfaces" ? clockFacesRow : modelData.kind === "docklooks" ? dockLooksRow : modelData.kind === "language" ? languageRow : infoRow
                 property var row: modelData
               }
             }
@@ -248,7 +261,7 @@ Card {
         stdout: StdioCollector { onStreamFinished: { tk.keyMsg = "Key removed."; tkSrc.run(["sd-ticker", "sources"]) } }
       }
       Text { visible: sc.pickKind === ""; x: 12; width: parent.width - 24; wrapMode: Text.Wrap; color: "#b8ffffff"; font.pixelSize: 12
-        text: "Shows live items in the top bar and in your desktop widgets. Everything here is OFF until you switch it on, and nothing goes online while it is off." }
+        text: Tr.t("Shows live items in the top bar and in your desktop widgets. Everything here is OFF until you switch it on, and nothing goes online while it is off.") }
       // one switch per source
       Repeater {
         model: [ { k: "crypto", t: "Crypto prices", s: "any coin you pick (CoinGecko)" }, { k: "stocks", t: "Stock prices", s: "any ticker you type (Yahoo Finance, unofficial feed)" },
@@ -273,7 +286,7 @@ Card {
         else tk.coinMsg = "Could not search (offline?)." } }
       TagEditor {
         visible: tk.cur.crypto === true && (sc.pickKind === "" || sc.pickKind === "crypto")
-        title: "Coins"; placeholder: "Search any coin (xrp, bytecoin, pepe ...) and press Find"; searchMode: true; maxLen: 30
+        title: Tr.t("Coins"); placeholder: Tr.t("Search any coin (xrp, bytecoin, pepe ...) and press Find"); searchMode: true; maxLen: 30
         items: Array.isArray(tk.cur.coins) ? tk.cur.coins : []
         note: tk.coinMsg
         suggestions: tk.coinRes.length ? tk.coinRes : [ { id: "bitcoin", label: "BTC" }, { id: "ethereum", label: "ETH" }, { id: "ripple", label: "XRP" }, { id: "solana", label: "SOL" }, { id: "dogecoin", label: "DOGE" }, { id: "cardano", label: "ADA" }, { id: "litecoin", label: "LTC" }, { id: "chainlink", label: "LINK" } ]
@@ -291,7 +304,7 @@ Card {
         else { tk.stockRes = []; var t = tk.stockTyped.toUpperCase().replace(/[^A-Z0-9.^=-]/g, ""); if (/^[A-Z0-9^][A-Z0-9.^=-]{0,11}$/.test(t)) { tk.addIn("symbols", t, 15); tk.stockMsg = "Offline: added " + t + " as typed." } else tk.stockMsg = "Could not search (offline?)." } } }
       TagEditor {
         visible: tk.cur.stocks === true && (sc.pickKind === "" || sc.pickKind === "stocks")
-        title: "Stocks"; placeholder: "Company or ticker (Tesla, AAPL, SHOP.TO ...) then Find"; searchMode: true; maxLen: 30
+        title: Tr.t("Stocks"); placeholder: Tr.t("Company or ticker (Tesla, AAPL, SHOP.TO ...) then Find"); searchMode: true; maxLen: 30
         items: Array.isArray(tk.cur.symbols) ? tk.cur.symbols : []
         note: tk.stockMsg
         suggestions: tk.stockRes
@@ -302,7 +315,7 @@ Card {
       // flights: the ones YOU name
       TagEditor {
         visible: tk.cur.flights === true && (sc.pickKind === "" || sc.pickKind === "flights")
-        title: "Flights"; placeholder: "Type a flight number (AC872, UA1234, BAW117) and press Add"; maxLen: 12
+        title: Tr.t("Flights"); placeholder: Tr.t("Type a flight number (AC872, UA1234, BAW117) and press Add"); maxLen: 12
         items: Array.isArray(tk.cur.flightList) ? tk.cur.flightList : []
         note: "Shows altitude and speed while the plane is in the air, and \"not in the air\" otherwise."
         onAddValue: function(v) { var t = v.toUpperCase().replace(/[^A-Z0-9]/g, ""); if (t.length >= 2 && t.length <= 8) tk.addIn("flightList", t, 8) }
@@ -310,29 +323,29 @@ Card {
       }
       // sports
       Column { visible: tk.cur.sports === true && (sc.pickKind === "" || sc.pickKind === "sports"); width: parent.width; spacing: 8
-        Text { x: 12; text: "Leagues (up to 8, no key needed)"; color: "#fff"; font.pixelSize: 12 }
+        Text { x: 12; text: Tr.t("Leagues (up to 8, no key needed)"); color: "#fff"; font.pixelSize: 12 }
         Flow { x: 12; width: parent.width - 24; spacing: 6
-          Repeater { model: [ { v: "nba", t: "NBA" }, { v: "nfl", t: "NFL" }, { v: "mlb", t: "MLB" }, { v: "nhl", t: "NHL" }, { v: "wnba", t: "WNBA" }, { v: "ncaaf", t: "College football" },
-                              { v: "ncaam", t: "College basketball" }, { v: "epl", t: "Premier League" }, { v: "laliga", t: "La Liga" }, { v: "bundesliga", t: "Bundesliga" },
-                              { v: "seriea", t: "Serie A" }, { v: "ligue1", t: "Ligue 1" }, { v: "mls", t: "MLS" }, { v: "ucl", t: "Champions League" } ]
+          Repeater { model: [ { v: "nba", t: "NBA" }, { v: "nfl", t: "NFL" }, { v: "mlb", t: "MLB" }, { v: "nhl", t: "NHL" }, { v: "wnba", t: "WNBA" }, { v: "ncaaf", t: Tr.t("College football") },
+                              { v: "ncaam", t: Tr.t("College basketball") }, { v: "epl", t: Tr.t("Premier League") }, { v: "laliga", t: Tr.t("La Liga") }, { v: "bundesliga", t: Tr.t("Bundesliga") },
+                              { v: "seriea", t: Tr.t("Serie A") }, { v: "ligue1", t: Tr.t("Ligue 1") }, { v: "mls", t: "MLS" }, { v: "ucl", t: Tr.t("Champions League") } ]
             delegate: Rectangle { required property var modelData; readonly property bool on: tk.inList("leagues", modelData.v); width: lt.implicitWidth + 20; height: 28; radius: 14; color: on ? "#2f84ff" : "#2b3142"
               Text { id: lt; anchors.centerIn: parent; text: (parent.on ? "\u2713 " : "") + modelData.t; color: "#fff"; font.pixelSize: 11 }
               MouseArea { anchors.fill: parent; onClicked: tk.toggleIn("leagues", modelData.v, 8) } } } }
-        Text { x: 12; width: parent.width - 24; wrapMode: Text.Wrap; color: "#b8ffffff"; font.pixelSize: 12; text: "Tap a league to see all its teams, then tap yours. Your teams get alerts and show first." }
+        Text { x: 12; width: parent.width - 24; wrapMode: Text.Wrap; color: "#b8ffffff"; font.pixelSize: 12; text: Tr.t("Tap a league to see all its teams, then tap yours. Your teams get alerts and show first.") }
         Flow { x: 12; width: parent.width - 24; spacing: 6
           Repeater { model: Array.isArray(tk.cur.leagues) ? tk.cur.leagues : []
             delegate: Rectangle { required property string modelData; readonly property bool on: tk.teamLg === modelData; width: bt.implicitWidth + 20; height: 26; radius: 13; color: on ? "#2457d6" : "#2b3142"; border.color: "#33ffffff"
               Text { id: bt; anchors.centerIn: parent; text: modelData.toUpperCase() + " teams"; color: "#fff"; font.pixelSize: 11 }
               MouseArea { anchors.fill: parent; onClicked: tk.showTeams(modelData) } } } }
         TagEditor {
-          title: "Your teams"; placeholder: "Or type a team code (TOR, LAL, KC, BOS ...) and press Add"; maxLen: 4
+          title: Tr.t("Your teams"); placeholder: Tr.t("Or type a team code (TOR, LAL, KC, BOS ...) and press Add"); maxLen: 4
           items: Array.isArray(tk.cur.teams) ? tk.cur.teams : []
           note: tk.teamMsg
           suggestions: tk.teamRes[tk.teamLg] ? tk.teamRes[tk.teamLg] : (tk.teamLg === "" ? [] : [])
           onAddValue: function(v) { var t = v.toUpperCase().replace(/[^A-Z]/g, ""); if (t.length >= 2 && t.length <= 4) tk.addIn("teams", t, 30) }
           onRemoveValue: function(v) { tk.toggleIn("teams", v, 30) }
         }
-        Text { x: 12; text: "Alert me when"; color: "#fff"; font.pixelSize: 12 }
+        Text { x: 12; text: Tr.t("Alert me when"); color: "#fff"; font.pixelSize: 12 }
         Row { x: 12; spacing: 6
           Repeater { model: [ { k: "start", t: "a game starts" }, { k: "score", t: "the score changes" }, { k: "final", t: "it ends" } ]
             delegate: Rectangle { required property var modelData; readonly property bool on: tk.sub("alerts", modelData.k); width: at.implicitWidth + 18; height: 28; radius: 14; color: on ? "#2f84ff" : "#2b3142"
@@ -340,31 +353,31 @@ Card {
               MouseArea { anchors.fill: parent; onClicked: tk.putSub("alerts", modelData.k, !parent.on) } } } }
         Row { x: 12; spacing: 6
           Rectangle { readonly property bool on: tk.sub("quiet", "on"); width: qt.implicitWidth + 18; height: 28; radius: 14; color: on ? "#2f84ff" : "#2b3142"
-            Text { id: qt; anchors.centerIn: parent; text: "Quiet hours"; color: "#fff"; font.pixelSize: 11 }
+            Text { id: qt; anchors.centerIn: parent; text: Tr.t("Quiet hours"); color: "#fff"; font.pixelSize: 11 }
             MouseArea { anchors.fill: parent; onClicked: tk.putSub("quiet", "on", !parent.on) } }
           Repeater { model: [ { k: "from", v: "21:00" }, { k: "from", v: "22:00" }, { k: "from", v: "23:00" }, { k: "to", v: "06:00" }, { k: "to", v: "07:00" }, { k: "to", v: "08:00" } ]
             delegate: Rectangle { required property var modelData; readonly property bool on: tk.cur.quiet && tk.cur.quiet[modelData.k] === modelData.v; visible: tk.sub("quiet", "on"); width: 50; height: 28; radius: 14; color: on ? "#2f84ff" : "#2b3142"
               Text { anchors.centerIn: parent; text: (modelData.k === "from" ? "from " : "to ") + modelData.v.slice(0, 2); color: "#fff"; font.pixelSize: 10 }
               MouseArea { anchors.fill: parent; onClicked: { var o = {}, c = tk.cur.quiet; if (c && typeof c === "object") for (var x in c) o[x] = c[x]; o[modelData.k] = modelData.v; tk.put("quiet", o) } } } } }
         Column { visible: false; width: parent.width; spacing: 8   // the old key is no longer needed: ESPN needs none
-        Text { x: 12; text: "Your free balldontlie.io key"; color: "#fff"; font.pixelSize: 12 }
+        Text { x: 12; text: Tr.t("Your free balldontlie.io key"); color: "#fff"; font.pixelSize: 12 }
         Row { x: 12; spacing: 8
           Rectangle { width: tk.width - 24 - 78 - 8; height: 30; radius: 8; color: "#0f1118"; border.color: "#22ffffff"
             TextInput { id: keyField; anchors { fill: parent; leftMargin: 8; rightMargin: 8 } verticalAlignment: TextInput.AlignVCenter; color: "#fff"; font.pixelSize: 12; echoMode: TextInput.Password; passwordCharacter: "\u2022"
-              Text { anchors.fill: parent; verticalAlignment: Text.AlignVCenter; color: "#66ffffff"; font.pixelSize: 12; visible: keyField.text.length === 0 && !keyField.activeFocus; text: tk.hasKey ? "A key is saved (paste a new one to replace)" : "Paste your key here" } } }
+              Text { anchors.fill: parent; verticalAlignment: Text.AlignVCenter; color: "#66ffffff"; font.pixelSize: 12; visible: keyField.text.length === 0 && !keyField.activeFocus; text: tk.hasKey ? Tr.t("A key is saved (paste a new one to replace)") : Tr.t("Paste your key here") } } }
           Rectangle { width: 78; height: 30; radius: 15; color: "#2457d6"; opacity: keyField.text.length > 7 ? 1 : 0.5
-            Text { anchors.centerIn: parent; text: "Save key"; color: "#fff"; font.pixelSize: 11 }
+            Text { anchors.centerIn: parent; text: Tr.t("Save key"); color: "#fff"; font.pixelSize: 11 }
             MouseArea { anchors.fill: parent; onClicked: { if (keyField.text.length < 8) return; keyW.running = true; keyW.write(keyField.text + "\n") } } }
         }
         Row { x: 12; spacing: 10; visible: tk.hasKey
-          Text { text: "A key is saved on this computer (private file)."; color: "#a8ffffff"; font.pixelSize: 11; anchors.verticalCenter: parent.verticalCenter }
-          Rectangle { width: 70; height: 24; radius: 12; color: "#3a2b2b"; Text { anchors.centerIn: parent; text: "Remove"; color: "#fff"; font.pixelSize: 11 }
+          Text { text: Tr.t("A key is saved on this computer (private file)."); color: "#a8ffffff"; font.pixelSize: 11; anchors.verticalCenter: parent.verticalCenter }
+          Rectangle { width: 70; height: 24; radius: 12; color: "#3a2b2b"; Text { anchors.centerIn: parent; text: Tr.t("Remove"); color: "#fff"; font.pixelSize: 11 }
             MouseArea { anchors.fill: parent; onClicked: keyClr.running = true } } }
-        Text { x: 12; width: parent.width - 24; wrapMode: Text.Wrap; font.pixelSize: 11; color: tk.keyMsg.indexOf("saved") >= 0 || tk.keyMsg.indexOf("removed") >= 0 ? "#46d36b" : "#ffb4a8"; text: tk.keyMsg !== "" ? tk.keyMsg : "Make a free key at balldontlie.io. It is sent only to balldontlie.io, never shown, never logged." }
+        Text { x: 12; width: parent.width - 24; wrapMode: Text.Wrap; font.pixelSize: 11; color: tk.keyMsg.indexOf("saved") >= 0 || tk.keyMsg.indexOf("removed") >= 0 ? "#46d36b" : "#ffb4a8"; text: tk.keyMsg !== "" ? tk.keyMsg : Tr.t("Make a free key at balldontlie.io. It is sent only to balldontlie.io, never shown, never logged.") }
         }
       }
       Item { width: 1; height: 6 }
-      Text { visible: sc.pickKind !== "" && tk.cur[sc.pickKind] !== true; x: 12; width: parent.width - 24; wrapMode: Text.Wrap; color: "#ffcba8"; font.pixelSize: 12; text: "Switch it on above, then choose." }
+      Text { visible: sc.pickKind !== "" && tk.cur[sc.pickKind] !== true; x: 12; width: parent.width - 24; wrapMode: Text.Wrap; color: "#ffcba8"; font.pixelSize: 12; text: Tr.t("Switch it on above, then choose.") }
     }
   }
   // pick the apps that live inside the bar: tap an app to add it, tap again to take it out (at most 12; the dock's own apps are the choices)
@@ -388,9 +401,9 @@ Card {
         if (k >= 0) l.splice(k, 1); else if (l.length < 12) l.push(id); else return
         sc.root.settingsCmd(["set", "barApps", JSON.stringify(l)])
       }
-      Text { x: 12; text: "Apps in the bar"; color: "#fff"; font.pixelSize: 13; font.weight: Font.DemiBold }
+      Text { x: 12; text: Tr.t("Apps in the bar"); color: "#fff"; font.pixelSize: 13; font.weight: Font.DemiBold }
       Text { x: 12; width: parent.width - 24; wrapMode: Text.Wrap; color: "#b8ffffff"; font.pixelSize: 12
-        text: "Tap an app to put it in the top bar (up to 12). Tap again to take it out. " + ar.chosen.length + " in the bar now." }
+        text: Tr.t("Tap an app to put it in the top bar (up to 12). Tap again to take it out. ") + ar.chosen.length + " in the bar now." }
       Flow {
         x: 12; width: parent.width - 24; spacing: 8
         Repeater {
@@ -431,9 +444,9 @@ Card {
         if (k >= 0) l.splice(k, 1); else l.push(id)
         sc.root.settingsCmd(["set", "dockHidden", JSON.stringify(l)])
       }
-      Text { x: 12; text: "Dock buttons"; color: "#fff"; font.pixelSize: 13; font.weight: Font.DemiBold }
+      Text { x: 12; text: Tr.t("Dock buttons"); color: "#fff"; font.pixelSize: 13; font.weight: Font.DemiBold }
       Text { x: 12; width: parent.width - 24; wrapMode: Text.Wrap; color: "#b8ffffff"; font.pixelSize: 12
-        text: "Tap a button to take it off the dock, tap again to bring it back. Settings always stays. " + dbr.hidden.length + " switched off." }
+        text: Tr.t("Tap a button to take it off the dock, tap again to bring it back. Settings always stays. ") + dbr.hidden.length + " switched off." }
       Flow {
         x: 12; width: parent.width - 24; spacing: 8
         Repeater {
@@ -459,9 +472,9 @@ Card {
       id: dw
       width: parent ? parent.width : 400; height: implicitHeight; spacing: 6
       readonly property var chosen: { var v = sc.val("widgets", []); return Array.isArray(v) ? v : [] }
-      Text { x: 12; text: "Desktop widgets"; color: "#fff"; font.pixelSize: 13; font.weight: Font.DemiBold }
+      Text { x: 12; text: Tr.t("Desktop widgets"); color: "#fff"; font.pixelSize: 13; font.weight: Font.DemiBold }
       Text { x: 12; width: parent.width - 24; wrapMode: Text.Wrap; color: "#b8ffffff"; font.pixelSize: 12
-        text: "Tap one to put a see-through box on your desktop. Drag it anywhere; hover it for bigger / smaller / in front of or behind windows / close. You can also right-click the Desktop widgets button on the dock." }
+        text: Tr.t("Tap one to put a see-through box on your desktop. Drag it anywhere; hover it for bigger / smaller / in front of or behind windows / close. You can also right-click the Desktop widgets button on the dock.") }
       Flow {
         x: 12; width: parent.width - 24; spacing: 8
         Repeater {
@@ -496,9 +509,9 @@ Card {
         if (k >= 0) l.splice(k, 1); else if (l.length < 10) l.push(id); else return
         sc.root.settingsCmd(["set", "barTools", JSON.stringify(l)])
       }
-      Text { x: 12; text: "Dock tools in the bar"; color: "#fff"; font.pixelSize: 13; font.weight: Font.DemiBold }
+      Text { x: 12; text: Tr.t("Dock tools in the bar"); color: "#fff"; font.pixelSize: 13; font.weight: Font.DemiBold }
       Text { x: 12; width: parent.width - 24; wrapMode: Text.Wrap; color: "#b8ffffff"; font.pixelSize: 12
-        text: "Tap a tool to put it in the top bar (up to 10), tap again to take it out. Clicking it in the bar opens the same card as in the dock. The AI fuel gauge shows its live percentage. " + tr.chosen.length + " in the bar now." }
+        text: Tr.t("Tap a tool to put it in the top bar (up to 10), tap again to take it out. Clicking it in the bar opens the same card as in the dock. The AI fuel gauge shows its live percentage. ") + tr.chosen.length + " in the bar now." }
       Flow {
         x: 12; width: parent.width - 24; spacing: 8
         Repeater {
@@ -527,13 +540,44 @@ Card {
       ClockPicker { id: pick; x: 8; y: 24; width: parent.width - 16; root: sc.root }
     }
   }
+  // the language list: SnapDock's own 33 names, each written in its own language; "Automatic" follows the computer
+  readonly property var languageNames: ({ en: "English", es: "Español", fr: "Français", de: "Deutsch", pt: "Português", it: "Italiano", nl: "Nederlands", pl: "Polski", sv: "Svenska", da: "Dansk", nb: "Norsk bokmål", fi: "Suomi", is: "Íslenska", tr: "Türkçe", el: "Ελληνικά", hu: "Magyar", lt: "Lietuvių", ga: "Gaeilge", ca: "Català", bs: "Bosanski", ar: "العربية", ur: "اردو", hi: "हिन्दी", bn: "বাংলা", ta: "தமிழ்", si: "සිංහල", th: "ไทย", vi: "Tiếng Việt", fil: "Filipino", ja: "日本語", ko: "한국어", zh: "中文", uz: "Oʻzbekcha" })
+  Component {
+    id: languageRow
+    Item {
+      width: parent ? parent.width : 400; height: 24 + flow.height + 10
+      Text { x: 12; y: 2; text: row.label + "  (" + (sc.val("language", "auto") === "auto" ? Tr.t("Automatic") : (sc.languageNames[sc.val("language", "auto")] || "")) + ")"; color: "#fff"; font.pixelSize: 13 }
+      Flow {
+        id: flow
+        x: 8; y: 24; width: parent.width - 16; spacing: 6
+        Repeater {
+          model: ["auto"].concat(Tr.codes)
+          delegate: Rectangle {
+            required property var modelData
+            readonly property bool sel: sc.val("language", "auto") === modelData
+            height: 26; radius: 13; width: lt.implicitWidth + 20
+            color: sel ? "#2f84ff" : "#2b3142"; border.color: "#33ffffff"
+            Text { id: lt; anchors.centerIn: parent; textFormat: Text.PlainText; text: modelData === "auto" ? Tr.t("Automatic") : sc.languageNames[modelData]; color: "#fff"; font.pixelSize: 12 }
+            MouseArea { anchors.fill: parent; onClicked: sc.root.settingsCmd(["set", "language", modelData]) }
+          }
+        }
+      }
+    }
+  }
   Component {
     id: dockLooksRow
     Item {
       id: dl
-      width: parent ? parent.width : 400; height: 24 + dpk.height + 8
-      Text { x: 12; y: 2; text: row.label + "  (7 looks; click one)"; color: "#fff"; font.pixelSize: 13 }
-      DockLookPicker { id: dpk; x: 8; y: 24; width: parent.width - 16; root: sc.root }
+      readonly property bool fam: row.family === true
+      width: parent ? parent.width : 400; height: 24 + dpk.height + (fam ? 44 : 8)
+      Text { x: 12; y: 2; width: parent.width - 28; elide: Text.ElideRight; text: row.label + "  " + (fam ? Tr.t("(tap one)") : Tr.t("(7 looks; click one)")); color: "#fff"; font.pixelSize: 13 }
+      DockLookPicker { id: dpk; x: 8; y: 24; width: parent.width - 16; root: sc.root; family: dl.fam; tw: Math.floor((width - 24) / 3); th: Math.round(tw * 0.32) }
+      Pill {          // same card, one source of truth: this is the button of the "New dock looks" notice, kept here for good
+        visible: dl.fam
+        x: 12; y: 24 + dpk.height + 8
+        label: (sc.root.dockStyle === "classic" && sc.root.menuStyle === "classic") ? Tr.t("Keep Classic") : Tr.t("Back to Classic")
+        onClicked: { if (!(sc.root.dockStyle === "classic" && sc.root.menuStyle === "classic")) sc.root.settingsCmd(["set", "glassFamily", "classic"]) }
+      }
     }
   }
   // three BIG look cards (drawings of the real looks, A / B / C), one under the other; a click changes the bar live (the bar watches the settings file)
@@ -545,19 +589,19 @@ Card {
       readonly property bool barOn: sc.val("bar", false) === true
       readonly property string cur: { var v = sc.val("barLook", "a"); return v === "b" || v === "c" ? v : "a" }
       readonly property var looks: [
-        { v: "a", name: "A  Islands", sub: "Three floating glass pills: workspaces, clock, status. Blue accent." },
-        { v: "b", name: "B  Edge-less", sub: "No panel. A black island in the middle grows when you point at it." },
-        { v: "c", name: "C  Glass strip", sub: "One light glass strip with a lane: the window title, or your scores and prices when the scroller is on." }
+        { v: "a", name: "A  Islands", sub: Tr.t("Three floating glass pills: workspaces, clock, status. Blue accent.") },
+        { v: "b", name: "B  Edge-less", sub: Tr.t("No panel. A black island in the middle grows when you point at it.") },
+        { v: "c", name: "C  Glass strip", sub: Tr.t("One light glass strip with a lane: the window title, or your scores and prices when the scroller is on.") }
       ]
       Rectangle {   // the bar is off: say so, and give the switch right here (a look is only visible while the SnapDock bar is on)
         id: offBanner
         visible: !lr.barOn
         x: 8; y: 6; width: parent.width - 16; height: 66; radius: 12; color: "#2a2410"; border.width: 1; border.color: "#66ffc94d"
         Text { x: 12; y: 8; width: parent.width - 24 - 150; wrapMode: Text.Wrap; color: "#ffe9b0"; font.pixelSize: 12
-          text: "The SnapDock top bar is off, so you will not see a look yet. Pick one below, or switch the bar on here." }
+          text: Tr.t("The SnapDock top bar is off, so you will not see a look yet. Pick one below, or switch the bar on here.") }
         Rectangle {
           anchors { right: parent.right; rightMargin: 10; verticalCenter: parent.verticalCenter } width: 130; height: 44; radius: 10; color: "#2f84ff"
-          Text { anchors.centerIn: parent; text: "Turn it on"; color: "#fff"; font.pixelSize: 13; font.weight: Font.DemiBold }
+          Text { anchors.centerIn: parent; text: Tr.t("Turn it on"); color: "#fff"; font.pixelSize: 13; font.weight: Font.DemiBold }
           MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: sc.root.settingsCmd(["set", "bar", "true"]) }
         }
       }
@@ -601,7 +645,7 @@ Card {
               x: 204; y: 14; width: parent.width - 204 - 12; spacing: 6
               Text { textFormat: Text.PlainText; text: lc.modelData.name; color: "#fff"; font.pixelSize: 15; font.weight: Font.DemiBold }
               Text { width: parent.width; wrapMode: Text.Wrap; text: lc.modelData.sub; color: "#b8ffffff"; font.pixelSize: 12 }
-              Text { visible: lc.sel; text: "\u2713 In use"; color: "#7fd0ff"; font.pixelSize: 13; font.weight: Font.DemiBold }
+              Text { visible: lc.sel; text: Tr.t("\u2713 In use"); color: "#7fd0ff"; font.pixelSize: 13; font.weight: Font.DemiBold }
             }
             MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: sc.root.pickBarLook(lc.modelData.v) }
           }
@@ -673,11 +717,11 @@ Card {
                 MouseArea { anchors.fill: parent; onClicked: { if (mr.on) sc.root.closeDock(modelData.name); else sc.root.openDock(modelData.name) } }
               }
             }
-            Text { text: "Dock on this screen is on the…"; color: "#99ffffff"; font.pixelSize: 11; visible: mr.on }
+            Text { text: Tr.t("Dock on this screen is on the…"); color: "#99ffffff"; font.pixelSize: 11; visible: mr.on }
             Row {
               spacing: 5; visible: mr.on
               Repeater {
-                model: [ { v: "bottom", t: "Bottom" }, { v: "top", t: "Top" }, { v: "left", t: "Left" }, { v: "right", t: "Right" } ]
+                model: [ { v: "bottom", t: Tr.t("Bottom") }, { v: "top", t: Tr.t("Top") }, { v: "left", t: Tr.t("Left") }, { v: "right", t: Tr.t("Right") } ]
                 delegate: Rectangle {
                   required property var modelData
                   readonly property bool sel: mr.lay.edge === modelData.v
@@ -687,7 +731,7 @@ Card {
                 }
               }
             }
-            Text { text: "Icon size on this screen   (" + sc.root.sizeNow(modelData) + " px)"; color: "#99ffffff"; font.pixelSize: 11; visible: mr.on }
+            Text { text: Tr.t("Icon size on this screen   (") + sc.root.sizeNow(modelData) + " px)"; color: "#99ffffff"; font.pixelSize: 11; visible: mr.on }
             Row {
               spacing: 5; visible: mr.on
               Rectangle { width: 34; height: 26; radius: 13; color: sm.containsMouse ? "#2a3346" : "#1c1f2b"; border.color: "#33ffffff"
@@ -697,7 +741,7 @@ Card {
                 Text { anchors.centerIn: parent; text: "+"; color: "#fff"; font.pixelSize: 16 }
                 MouseArea { id: bg; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: sc.root.stepSize(mr.modelData, 1) } }
               Repeater {
-                model: [ { v: 0, t: "Auto" }, { v: 36, t: "S" }, { v: 48, t: "M" }, { v: 60, t: "L" }, { v: 76, t: "XL" } ]
+                model: [ { v: 0, t: Tr.t("Auto") }, { v: 36, t: "S" }, { v: 48, t: "M" }, { v: 60, t: "L" }, { v: 76, t: "XL" } ]
                 delegate: Rectangle {
                   required property var modelData
                   readonly property bool sel: modelData.v === 0 ? mr.lay.size === 0 : mr.lay.size === modelData.v
@@ -707,11 +751,11 @@ Card {
                 }
               }
             }
-            Text { text: "What it shows"; color: "#99ffffff"; font.pixelSize: 11; visible: mr.on }
+            Text { text: Tr.t("What it shows"); color: "#99ffffff"; font.pixelSize: 11; visible: mr.on }
             Row {
               spacing: 5; visible: mr.on
               Repeater {
-                model: [ { v: "full", t: "Everything" }, { v: "compact", t: "Compact (essentials)" } ]
+                model: [ { v: "full", t: Tr.t("Everything") }, { v: "compact", t: Tr.t("Compact (essentials)") } ]
                 delegate: Rectangle {
                   required property var modelData
                   readonly property bool sel: mr.lay.role === modelData.v
@@ -723,7 +767,7 @@ Card {
               Rectangle {
                 visible: !mr.isPri
                 width: pl.implicitWidth + 22; height: 26; radius: 13; color: pm.containsMouse ? "#2a3346" : "#1c1f2b"; border.color: "#4CC2FF"
-                Text { id: pl; anchors.centerIn: parent; text: "Make this the primary screen"; color: "#fff"; font.pixelSize: 12 }
+                Text { id: pl; anchors.centerIn: parent; text: Tr.t("Make this the primary screen"); color: "#fff"; font.pixelSize: 12 }
                 MouseArea { id: pm; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: sc.root.setPrimary(mr.modelData) }
               }
             }
@@ -731,7 +775,7 @@ Card {
         }
       }
       Text { x: 12; width: parent.width - 24; wrapMode: Text.Wrap; color: "#88ffffff"; font.pixelSize: 11
-        text: "The PRIMARY screen is where cards, Search and pop-ups open when you use a shortcut or the command line. Everything is remembered by monitor, so an unplugged-and-replugged screen keeps it. The last dock on screen can't be turned off. A narrow portrait screen starts as Compact so Settings is always reachable." }
+        text: Tr.t("The PRIMARY screen is where cards, Search and pop-ups open when you use a shortcut or the command line. Everything is remembered by monitor, so an unplugged-and-replugged screen keeps it. The last dock on screen can't be turned off. A narrow portrait screen starts as Compact so Settings is always reachable.") }
     }
   }
   Component {
@@ -773,7 +817,7 @@ Card {
       Flow {
         x: 12; y: 28; width: parent.width - 24; spacing: 6
         Repeater {
-          model: [ { v: "local", t: "On this computer (private)" }, { v: "cloud", t: "Cloud" }, { v: "both", t: "Both" }, { v: "typing", t: "Typing only" } ]
+          model: [ { v: "local", t: Tr.t("On this computer (private)") }, { v: "cloud", t: Tr.t("Cloud") }, { v: "both", t: Tr.t("Both") }, { v: "typing", t: Tr.t("Typing only") } ]
           delegate: Rectangle {
             required property var modelData
             readonly property bool sel: ve.cur === modelData.v
@@ -785,7 +829,7 @@ Card {
       }
       Text {
         x: 12; y: 62; width: parent.width - 24; wrapMode: Text.Wrap; font.pixelSize: 11; color: ve.st && ve.st.leaves_computer ? "#ffb347" : "#a8ffffff"
-        text: !ve.st ? "Checking this computer…"
+        text: !ve.st ? Tr.t("Checking this computer…")
             : ve.st.typing_only ? "Voice is off. Search and Help use typing."
             : ve.st.needs_choice ? "This computer is too slow for private on-device voice. Pick Cloud (your audio goes to " + ve.st.who + ") or Typing only. Nothing is sent until you also add your own key."
             : ve.st.active === "cloud" ? "Your voice is sent to " + ve.st.who + " over a secure connection when you hold the microphone: up to 12 seconds, nothing else."
@@ -817,20 +861,20 @@ Card {
         stderr: StdioCollector { onStreamFinished: if (text.length) sc.root.log("helper-key stderr: <hidden>") }   // never log what a key command printed
       }
       Row { x: 12; y: 6; spacing: 6
-        Text { anchors.verticalCenter: parent.verticalCenter; text: "Provider"; color: "#fff"; font.pixelSize: 12 }
-        Repeater { model: kr.voiceKey ? [ { v: "groq", t: "Groq" }, { v: "openai", t: "OpenAI" } ] : [ { v: "ollama", t: "Ollama (this computer)" }, { v: "groq", t: "Groq" }, { v: "openai", t: "OpenAI" } ]
+        Text { anchors.verticalCenter: parent.verticalCenter; text: Tr.t("Provider"); color: "#fff"; font.pixelSize: 12 }
+        Repeater { model: kr.voiceKey ? [ { v: "groq", t: "Groq" }, { v: "openai", t: "OpenAI" } ] : [ { v: "ollama", t: Tr.t("Ollama (this computer)") }, { v: "groq", t: "Groq" }, { v: "openai", t: "OpenAI" } ]
           delegate: Rectangle { required property var modelData; width: pt.implicitWidth + 16; height: 24; radius: 12; color: kr.provider === modelData.v ? "#2f84ff" : "#2b3142"
             Text { id: pt; anchors.centerIn: parent; text: modelData.t; color: "#fff"; font.pixelSize: 11 }
             MouseArea { anchors.fill: parent; onClicked: { kr.provider = modelData.v; if (modelData.v === "ollama") { keySaver.pv = "ollama"; keySaver.running = true; keySaver.write("\n") } } } } }
       }
       Rectangle { x: 12; y: 38; width: parent.width - 100; height: 30; radius: 8; color: "#0f1118"; border.color: "#22ffffff"; visible: kr.provider !== "ollama"
         TextInput { id: keyField; anchors { fill: parent; leftMargin: 8; rightMargin: 8 } verticalAlignment: TextInput.AlignVCenter; color: "#fff"; font.pixelSize: 12; echoMode: TextInput.Password; passwordCharacter: "•"; clip: true
-          Text { anchors.fill: parent; verticalAlignment: Text.AlignVCenter; color: "#66ffffff"; font.pixelSize: 12; visible: keyField.text.length === 0 && !keyField.activeFocus; text: kr.hasKey ? "A key is saved. Paste a new one to replace it" : "Paste your own key here" } } }
+          Text { anchors.fill: parent; verticalAlignment: Text.AlignVCenter; color: "#66ffffff"; font.pixelSize: 12; visible: keyField.text.length === 0 && !keyField.activeFocus; text: kr.hasKey ? Tr.t("A key is saved. Paste a new one to replace it") : Tr.t("Paste your own key here") } } }
       Rectangle { x: parent.width - 80; y: 38; width: 68; height: 30; radius: 15; color: "#2457d6"; visible: kr.provider !== "ollama"; opacity: keyField.text.length > 7 ? 1 : 0.5
-        Text { anchors.centerIn: parent; text: "Save key"; color: "#fff"; font.pixelSize: 11 }
+        Text { anchors.centerIn: parent; text: Tr.t("Save key"); color: "#fff"; font.pixelSize: 11 }
         MouseArea { anchors.fill: parent; onClicked: { if (keyField.text.length < 8) return; keySaver.pv = kr.provider; keySaver.running = true; keySaver.write(keyField.text + "\n") } } }
       Text { x: 12; y: 74; width: parent.width - 24; wrapMode: Text.Wrap; font.pixelSize: 11; color: kr.msg === "Saved." ? "#46d36b" : "#ffb4a8"
-        text: kr.msg !== "" ? kr.msg : (kr.provider === "ollama" ? "Ollama runs on this computer: no key, nothing is sent anywhere." : "Make a free key on your provider's website, paste it here. SnapDock stores it only in your own config folder" + (kr.voiceKey ? ". It is used only if you also said Yes to cloud voice." : ".")) }
+        text: kr.msg !== "" ? kr.msg : (kr.provider === "ollama" ? Tr.t("Ollama runs on this computer: no key, nothing is sent anywhere.") : "Make a free key on your provider's website, paste it here. SnapDock stores it only in your own config folder" + (kr.voiceKey ? Tr.t(". It is used only if you also said Yes to cloud voice.") : ".")) }
     }
   }
   Component {

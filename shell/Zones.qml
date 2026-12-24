@@ -122,10 +122,10 @@ PanelWindow {
       spacing: 8
       Row {
         spacing: 8
-        MenuBtn { sym: "✎"; tip: "draw zones"; width: 44; height: 40; onClicked: { win.drawMode = !win.drawMode; if (!win.drawMode) { win.draft = Qt.rect(0,0,0,0); win.dragOrigin = null } } }
-        MenuBtn { sym: "⌫"; tip: "clear zones"; width: 44; height: 40; onClicked: win.clearZones() }
-        MenuBtn { sym: "▦"; tip: "put my open windows into the zones"; width: 44; height: 40; onClicked: win.fillAll() }
-        MenuBtn { sym: "✓"; tip: "done"; width: 44; height: 40; onClicked: win.open = false }
+        MenuBtn { sym: "✎"; tip: Tr.t("draw zones"); width: 44; height: 40; onClicked: { win.drawMode = !win.drawMode; if (!win.drawMode) { win.draft = Qt.rect(0,0,0,0); win.dragOrigin = null } } }
+        MenuBtn { sym: "⌫"; tip: Tr.t("clear zones"); width: 44; height: 40; onClicked: win.clearZones() }
+        MenuBtn { sym: "▦"; tip: Tr.t("put my open windows into the zones"); width: 44; height: 40; onClicked: win.fillAll() }
+        MenuBtn { sym: "✓"; tip: Tr.t("done"); width: 44; height: 40; onClicked: win.open = false }
       }
       Row {
         spacing: 6; anchors.horizontalCenter: parent.horizontalCenter
@@ -141,7 +141,7 @@ PanelWindow {
       }
       Text {
         anchors.horizontalCenter: parent.horizontalCenter; color: "#ffffff"; font.pixelSize: 13
-        text: (win.screen ? win.screen.name + ": " : "") + (win.drawMode ? "Drag to draw a zone (release to add)" : (win.zoneList.length ? win.zoneList.length + " zone(s) — click a zone to snap the active window, ▦ fills them with your open windows" : "Pick 1 / 2 / 3 / 4 above, or ✎ to draw your own"))
+        text: (win.screen ? win.screen.name + ": " : "") + (win.drawMode ? Tr.t("Drag to draw a zone (release to add)") : (win.zoneList.length ? win.zoneList.length + " zone(s) — click a zone to snap the active window, ▦ fills them with your open windows" : Tr.t("Pick 1 / 2 / 3 / 4 above, or ✎ to draw your own")))
       }
     }
   }

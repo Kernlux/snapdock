@@ -19,7 +19,7 @@ Card {
   property bool pickerOpen: false
   property string say: ""
 
-  title: collapsed ? "1UP Radio  \u00b7  " + (nowLine || (station.name || "")) : "1UP Radio"
+  title: collapsed ? "1UP Radio  \u00b7  " + (nowLine || (station.name || "")) : Tr.t("1UP Radio")
   mini: Round { d: 30; accent: true; anchors.verticalCenter: parent.verticalCenter; anchors.right: parent.right; glyph: rc.playing ? "\u275a\u275a" : (rc.busy || rc.buffering ? "\u2026" : "\u25b6"); onTapped: rc.playPause() }
   readonly property real maxW: Where.screen() ? Where.screen().width - 24 : 1200
   readonly property real maxH: Where.screen() ? Where.screen().height - 160 : 800
@@ -176,7 +176,7 @@ Card {
       color: "#1c1f2b"; border.color: sti.activeFocus ? "#4CC2FF" : "#33ffffff"; border.width: 1
       TextInput { id: sti; anchors { fill: parent; leftMargin: 12; rightMargin: 28 } verticalAlignment: TextInput.AlignVCenter; color: "#ffffff"; font.pixelSize: 12; clip: true
         selectByMouse: true; onTextChanged: rc.filter = text
-        Text { textFormat: Text.PlainText; anchors.fill: parent; verticalAlignment: Text.AlignVCenter; visible: sti.text === ""; color: "#66ffffff"; font.pixelSize: 12; text: "Search all " + rc.stations.length + " stations\u2026" } }
+        Text { textFormat: Text.PlainText; anchors.fill: parent; verticalAlignment: Text.AlignVCenter; visible: sti.text === ""; color: "#66ffffff"; font.pixelSize: 12; text: Tr.t("Search all ") + rc.stations.length + " stations\u2026" } }
       Text { visible: sti.text !== ""; anchors { right: parent.right; rightMargin: 10; verticalCenter: parent.verticalCenter } text: "\u2715"; color: "#aaffffff"; font.pixelSize: 11
         MouseArea { anchors.fill: parent; anchors.margins: -6; onClicked: { sti.text = ""; sti.forceActiveFocus() } } }
     }
@@ -201,7 +201,7 @@ Card {
         Column {
           anchors { left: srImg.right; leftMargin: 9; right: eq.left; rightMargin: 6; verticalCenter: parent.verticalCenter }
           Text { textFormat: Text.PlainText; width: parent.width; elide: Text.ElideRight; text: modelData.name || ""; color: "#ffffff"; font { pixelSize: modelData.level ? 11 : 12; weight: Font.DemiBold } }
-          Text { textFormat: Text.PlainText; visible: !modelData.level; width: parent.width; elide: Text.ElideRight; text: modelData.soon ? "Coming soon" : (modelData.kids ? modelData.kids + " channels  \u00b7  " : "") + (modelData.tag || ""); color: "#99ffffff"; font.pixelSize: 10 }
+          Text { textFormat: Text.PlainText; visible: !modelData.level; width: parent.width; elide: Text.ElideRight; text: modelData.soon ? Tr.t("Coming soon") : (modelData.kids ? modelData.kids + " channels  \u00b7  " : "") + (modelData.tag || ""); color: "#99ffffff"; font.pixelSize: 10 }
         }
         Text { textFormat: Text.PlainText; id: eq; anchors { right: fold.left; rightMargin: 4; verticalCenter: parent.verticalCenter } text: modelData.id === rc.station.id && rc.playing ? "\u266a" : ""; color: "#4CC2FF"; font.pixelSize: 14 }
         Rectangle {   // fold / unfold the family's channels
@@ -217,10 +217,10 @@ Card {
             if (m.button === Qt.RightButton) {
               var sid = modelData.id
               rc.menuAt(srm, m.x, m.y, modelData.name, [
-                { label: "Play this station", disabled: modelData.soon, run: function() { rc.chooseStation(sid) } },
-                { label: "Use it, but don't play yet", disabled: modelData.soon, run: function() { rc.cmd(["station", sid]) } },
+                { label: Tr.t("Play this station"), disabled: modelData.soon, run: function() { rc.chooseStation(sid) } },
+                { label: Tr.t("Use it, but don't play yet"), disabled: modelData.soon, run: function() { rc.cmd(["station", sid]) } },
                 { sep: true },
-                { label: "Open its website", run: function() { var st = rc.byId(sid); if (st && st.site) Quickshell.execDetached([rc.root.binDir + "/sd-open", st.site]) } }
+                { label: Tr.t("Open its website"), run: function() { var st = rc.byId(sid); if (st && st.site) Quickshell.execDetached([rc.root.binDir + "/sd-open", st.site]) } }
               ])
             } else if (!modelData.soon) rc.chooseStation(modelData.id)
           } }
@@ -242,20 +242,20 @@ Card {
   }
 
   SizeSwitch { anchors { right: parent.right; top: parent.top; topMargin: -40; rightMargin: 104 } }
-  Pill { anchors { right: parent.right; top: parent.top; topMargin: -43; rightMargin: 198 } height: 26; label: "\u2594 Top bar"; onClicked: { rc.open = false; root.radioBarDock(Where.screenName) } }
+  Pill { anchors { right: parent.right; top: parent.top; topMargin: -43; rightMargin: 198 } height: 26; label: Tr.t("\u2594 Top bar"); onClicked: { rc.open = false; root.radioBarDock(Where.screenName) } }
   function menuTest() { ctx.show(120, 120, "1UP Radio", cardEntries()) }
   function cardEntries() { return [
-        { label: playing ? "Pause" : "Play", run: function() { playPause() } },
-        { label: "Live", run: function() { live() } },
-        { label: "Stop", disabled: !running, run: function() { stopIt() } },
-        { label: muted ? "Unmute" : "Mute", run: function() { mute() } },
-        { label: "Save this song", disabled: !track, run: function() { saveSong() } },
+        { label: playing ? Tr.t("Pause") : Tr.t("Play"), run: function() { playPause() } },
+        { label: Tr.t("Live"), run: function() { live() } },
+        { label: Tr.t("Stop"), disabled: !running, run: function() { stopIt() } },
+        { label: muted ? Tr.t("Unmute") : Tr.t("Mute"), run: function() { mute() } },
+        { label: Tr.t("Save this song"), disabled: !track, run: function() { saveSong() } },
         { sep: true },
-        { label: "Size: small", sub: size === "s" ? "✓" : "", run: function() { setSize("s") } },
-        { label: "Size: medium", sub: size === "m" ? "✓" : "", run: function() { setSize("m") } },
-        { label: "Size: large", sub: size === "l" ? "✓" : "", run: function() { setSize("l") } },
+        { label: Tr.t("Size: small"), sub: size === "s" ? "✓" : "", run: function() { setSize("s") } },
+        { label: Tr.t("Size: medium"), sub: size === "m" ? "✓" : "", run: function() { setSize("m") } },
+        { label: Tr.t("Size: large"), sub: size === "l" ? "✓" : "", run: function() { setSize("l") } },
         { sep: true },
-        { label: "Put the player in the top bar", run: function() { rc.open = false; root.radioBarDock(Where.screenName) } } ] }
+        { label: Tr.t("Put the player in the top bar"), run: function() { rc.open = false; root.radioBarDock(Where.screenName) } } ] }
   MouseArea {   // right-click anywhere on the card background: transport + size shortcuts
     anchors.fill: parent; acceptedButtons: Qt.RightButton; z: -1
     onClicked: function(m) {
@@ -302,7 +302,7 @@ Card {
     Column {
       anchors { left: mArt.right; leftMargin: 10; right: parent.right; verticalCenter: mArt.verticalCenter } spacing: 2
       Row { spacing: 6; width: parent.width
-        Text { textFormat: Text.PlainText; width: Math.min(implicitWidth, parent.width - (rc.playing ? 72 : 0)); elide: Text.ElideRight; text: rc.station.name || "Radio"; color: "#ffffff"; font { pixelSize: 17; weight: Font.DemiBold } }
+        Text { textFormat: Text.PlainText; width: Math.min(implicitWidth, parent.width - (rc.playing ? 72 : 0)); elide: Text.ElideRight; text: rc.station.name || Tr.t("Radio"); color: "#ffffff"; font { pixelSize: 17; weight: Font.DemiBold } }
         Rectangle { visible: rc.playing; anchors.verticalCenter: parent.verticalCenter; width: onAir.implicitWidth + 12; height: 16; radius: 8; color: "#e0303f"
           Text { id: onAir; anchors.centerIn: parent; text: "ON AIR"; color: "#ffffff"; font { pixelSize: 8; weight: Font.Bold; letterSpacing: 1 } } }
       }
@@ -313,7 +313,7 @@ Card {
       anchors { left: parent.left; right: parent.right; top: mArt.bottom; topMargin: 10 }
       height: 28; radius: 14; color: pkm.containsMouse || rc.pickerOpen ? "#2a3346" : "#1c1f2b"; border.color: "#33ffffff"; border.width: 1
       Text { anchors { left: parent.left; leftMargin: 12; right: parent.right; rightMargin: 28; verticalCenter: parent.verticalCenter } elide: Text.ElideRight
-        text: "Station: " + (rc.station.name || "") + "   \u00b7   browse " + rc.stations.length + " stations"; color: "#ffffff"; font.pixelSize: 11 }
+        text: Tr.t("Station: ") + (rc.station.name || "") + "   \u00b7   browse " + rc.stations.length + " stations"; color: "#ffffff"; font.pixelSize: 11 }
       Text { textFormat: Text.PlainText; anchors { right: parent.right; rightMargin: 12; verticalCenter: parent.verticalCenter } text: rc.pickerOpen ? "▴" : "▾"; color: "#aaffffff"; font.pixelSize: 12 }
       MouseArea { id: pkm; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: rc.pickerOpen = !rc.pickerOpen }
     }
@@ -329,7 +329,7 @@ Card {
         Column {
           id: mNowCol
           x: 12; y: 12; width: parent.width - 24; spacing: 3
-          Text { width: parent.width; text: "NOW PLAYING"; color: "#88ffffff"; font { pixelSize: 10; letterSpacing: 1.2; weight: Font.DemiBold } }
+          Text { width: parent.width; text: Tr.t("NOW PLAYING"); color: "#88ffffff"; font { pixelSize: 10; letterSpacing: 1.2; weight: Font.DemiBold } }
           Text { textFormat: Text.PlainText; width: parent.width; elide: Text.ElideRight; text: rc.nowLine; color: "#ffffff"; font { pixelSize: 15; weight: Font.DemiBold } }
           Text { textFormat: Text.PlainText; visible: text !== ""; width: parent.width; elide: Text.ElideRight; text: rc.nowTitle; color: "#ddffffff"; font.pixelSize: 13 }
           Item { width: 1; height: 3 }
@@ -343,7 +343,7 @@ Card {
       anchors { left: parent.left; right: parent.right; bottom: parent.bottom } height: 44
       Row { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; spacing: 8
         Round { d: 44; accent: true; glyph: rc.playing ? "❚❚" : (rc.busy || rc.buffering ? "…" : "▶"); onTapped: rc.playPause(); anchors.verticalCenter: parent.verticalCenter }
-        Pill { label: "Live"; accent: rc.playing && !rc.paused; onClicked: rc.live(); anchors.verticalCenter: parent.verticalCenter }
+        Pill { label: Tr.t("Live"); accent: rc.playing && !rc.paused; onClicked: rc.live(); anchors.verticalCenter: parent.verticalCenter }
         Round { d: 30; glyph: "■"; opacity: rc.running ? 1 : 0.4; onTapped: rc.stopIt(); anchors.verticalCenter: parent.verticalCenter }
         Round { d: 30; glyph: rc.isSaved ? "♥" : "♡"; lit: rc.isSaved; opacity: rc.track ? 1 : 0.4; onTapped: rc.saveSong(); anchors.verticalCenter: parent.verticalCenter }
       }
@@ -366,7 +366,7 @@ Card {
       Column {
         anchors { left: lArt.right; leftMargin: 10; right: parent.right; verticalCenter: lArt.verticalCenter } spacing: 2
         Row { spacing: 6; width: parent.width
-          Text { textFormat: Text.PlainText; width: Math.min(implicitWidth, parent.width - (rc.playing ? 72 : 0)); elide: Text.ElideRight; text: rc.station.name || "Radio"; color: "#ffffff"; font { pixelSize: 17; weight: Font.DemiBold } }
+          Text { textFormat: Text.PlainText; width: Math.min(implicitWidth, parent.width - (rc.playing ? 72 : 0)); elide: Text.ElideRight; text: rc.station.name || Tr.t("Radio"); color: "#ffffff"; font { pixelSize: 17; weight: Font.DemiBold } }
           Rectangle { visible: rc.playing; anchors.verticalCenter: parent.verticalCenter; width: onAirL.implicitWidth + 12; height: 16; radius: 8; color: "#e0303f"
             Text { id: onAirL; anchors.centerIn: parent; text: "ON AIR"; color: "#ffffff"; font { pixelSize: 8; weight: Font.Bold; letterSpacing: 1 } } }
         }
@@ -381,7 +381,7 @@ Card {
         Column {
           id: lNowCol
           x: 12; y: 12; width: parent.width - 24; spacing: 3
-          Text { width: parent.width; text: "NOW PLAYING"; color: "#88ffffff"; font { pixelSize: 10; letterSpacing: 1.2; weight: Font.DemiBold } }
+          Text { width: parent.width; text: Tr.t("NOW PLAYING"); color: "#88ffffff"; font { pixelSize: 10; letterSpacing: 1.2; weight: Font.DemiBold } }
           Text { textFormat: Text.PlainText; width: parent.width; elide: Text.ElideRight; text: rc.nowLine; color: "#ffffff"; font { pixelSize: 15; weight: Font.DemiBold } }
           Text { textFormat: Text.PlainText; visible: text !== ""; width: parent.width; elide: Text.ElideRight; text: rc.nowTitle; color: "#ddffffff"; font.pixelSize: 13 }
           Item { width: 1; height: 3 }
@@ -401,7 +401,7 @@ Card {
         anchors { left: parent.left; right: parent.right; bottom: parent.bottom } height: 44
         Row { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; spacing: 8
           Round { d: 44; accent: true; glyph: rc.playing ? "❚❚" : (rc.busy || rc.buffering ? "…" : "▶"); onTapped: rc.playPause(); anchors.verticalCenter: parent.verticalCenter }
-          Pill { label: "Live"; accent: rc.playing && !rc.paused; onClicked: rc.live(); anchors.verticalCenter: parent.verticalCenter }
+          Pill { label: Tr.t("Live"); accent: rc.playing && !rc.paused; onClicked: rc.live(); anchors.verticalCenter: parent.verticalCenter }
           Round { d: 30; glyph: "■"; opacity: rc.running ? 1 : 0.4; onTapped: rc.stopIt(); anchors.verticalCenter: parent.verticalCenter }
           Round { d: 30; glyph: rc.isSaved ? "♥" : "♡"; lit: rc.isSaved; opacity: rc.track ? 1 : 0.4; onTapped: rc.saveSong(); anchors.verticalCenter: parent.verticalCenter }
         }

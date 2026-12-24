@@ -8,15 +8,15 @@ Card {
   id: pm
   required property var root
   property string armed: ""
-  title: "Power"
+  title: Tr.t("Power")
   slim: true
   cw: Math.round(Math.min(180, Where.menuW + 26)); ch: Math.max(250, 64 + pcol.implicitHeight)          // as wide as the dock allows
   onOpenChanged: armed = ""
   readonly property var actions: [
-    { id: "sleep",   label: "Sleep",     cmd: ["systemctl", "suspend"] },
-    { id: "restart", label: "Restart",   cmd: ["systemctl", "reboot"] },
-    { id: "shutdown", label: "Shut down", cmd: ["systemctl", "poweroff"] },
-    { id: "logout",  label: "Log out",   cmd: ["hyprctl", "dispatch", "exit"] }
+    { id: "sleep",   label: Tr.t("Sleep"),     cmd: ["systemctl", "suspend"] },
+    { id: "restart", label: Tr.t("Restart"),   cmd: ["systemctl", "reboot"] },
+    { id: "shutdown", label: Tr.t("Shut down"), cmd: ["systemctl", "poweroff"] },
+    { id: "logout",  label: Tr.t("Log out"),   cmd: ["hyprctl", "dispatch", "exit"] }
   ]
   function fire(a) { root.log("power: " + a.id); runner.command = a.cmd; runner.running = true; open = false }
   MenuGlide { id: glide; visible: Where.glassMenus; rtl: Where.rtl }

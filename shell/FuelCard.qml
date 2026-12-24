@@ -10,7 +10,7 @@ Card {
   id: fc
   required property var root
   readonly property var w: root.wid
-  title: "AI fuel"
+  title: Tr.t("AI fuel")
   cw: 470
   ch: Math.min(700, (Where.screen() ? Where.screen().height : 800) - 160)
   mini: Text { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; color: "#ffffff"; font.pixelSize: 13; font.weight: Font.DemiBold; text: fc.hasData ? fc.bigText : "" }
@@ -95,7 +95,7 @@ Card {
           spacing: 3; width: parent.width - 156; anchors.verticalCenter: parent.verticalCenter
           Text { text: fc.bigText; color: fc.hasData && fc.isPrepaid && !fc.moneyKnown ? "#88ffffff" : "#ffffff"; font.pixelSize: fc.isPrepaid && fc.moneyKnown ? 30 : (fc.pct < 0 ? 24 : 38); font.weight: Font.Bold }
           Text { text: fc.bigSub; color: "#b3ffffff"; font.pixelSize: 13; width: parent.width; wrapMode: Text.WordWrap }
-          Text { text: fc.hasData ? fc.headline() : "Reading the gauges..."; width: parent.width; wrapMode: Text.WordWrap; color: "#ffffff"; font.pixelSize: 12 }
+          Text { text: fc.hasData ? fc.headline() : Tr.t("Reading the gauges..."); width: parent.width; wrapMode: Text.WordWrap; color: "#ffffff"; font.pixelSize: 12 }
           Text { visible: text !== ""; text: fc.hasData ? fc.costLine(fc.primaryAgent) : ""; color: "#a6ffffff"; font.pixelSize: 11; width: parent.width; wrapMode: Text.WordWrap }
           Text { visible: text !== ""; text: fc.hasData && fc.primaryAgent ? fc.fmt(fc.primaryAgent.todayTokens) + " tokens today" + (fc.primaryAgent.todayEstimated ? "  -  estimated" : "") : ""; color: "#99ffffff"; font.pixelSize: 11 }
           Text { visible: text !== ""; text: fc.hasData ? fc.resetsIn(fc.st.resetsAt) : ""; color: "#99ffffff"; font.pixelSize: 11 }
@@ -104,10 +104,10 @@ Card {
       }
       Row {
         spacing: 8
-        Pill { label: "Refresh"; onClicked: fc.w.fuelRefresh(true) }
-        Pill { label: "Open Omarchy agents panel"; accent: true; onClicked: { Quickshell.execDetached([fc.root.binDir + "/sd-fuel", "open"]); fc.open = false } }
+        Pill { label: Tr.t("Refresh"); onClicked: fc.w.fuelRefresh(true) }
+        Pill { label: Tr.t("Open Omarchy agents panel"); accent: true; onClicked: { Quickshell.execDetached([fc.root.binDir + "/sd-fuel", "open"]); fc.open = false } }
       }
-      Text { text: "Main gauge (shown on the dock)"; color: "#99ffffff"; font.pixelSize: 11; font.weight: Font.DemiBold }
+      Text { text: Tr.t("Main gauge (shown on the dock)"); color: "#99ffffff"; font.pixelSize: 11; font.weight: Font.DemiBold }
       Flow {
         width: parent.width; spacing: 6
         Repeater {
@@ -131,7 +131,7 @@ Card {
           Row {
             width: parent.width; spacing: 8
             Text { textFormat: Text.PlainText; id: an; text: modelData.name; color: "#ffffff"; font.pixelSize: 13; font.weight: Font.DemiBold; width: 104; elide: Text.ElideRight }
-            Text { text: modelData.kind === "prepaid" ? (modelData.wallet ? (modelData.wallet.state === "live" ? "prepaid  -  live balance" : "prepaid  -  from your budget") : "prepaid") : (modelData.kind === "quota" ? "quota" : (modelData.tier || ""))
+            Text { text: modelData.kind === "prepaid" ? (modelData.wallet ? (modelData.wallet.state === "live" ? Tr.t("prepaid  -  live balance") : Tr.t("prepaid  -  from your budget")) : Tr.t("prepaid")) : (modelData.kind === "quota" ? Tr.t("quota") : (modelData.tier || ""))
               color: "#80ffffff"; font.pixelSize: 11; anchors.verticalCenter: parent.verticalCenter; width: Math.max(0, parent.width - an.width - rt.implicitWidth - 40 - 24); elide: Text.ElideRight }
             Text { id: rt; text: fc.agentRight(modelData); anchors.verticalCenter: parent.verticalCenter
               color: modelData.level !== null && modelData.level !== undefined ? (modelData.level < 0.1 ? "#ff5c5c" : modelData.level < 0.25 ? "#ffb020" : "#ffffff") : "#80ffffff"; font.pixelSize: 12 }
@@ -198,7 +198,7 @@ Card {
       Column {
         visible: fc.addable.length > 0
         width: parent.width; spacing: 6
-        Text { text: "Add a gauge back"; color: "#99ffffff"; font.pixelSize: 11; font.weight: Font.DemiBold }
+        Text { text: Tr.t("Add a gauge back"); color: "#99ffffff"; font.pixelSize: 11; font.weight: Font.DemiBold }
         Flow {
           width: parent.width; spacing: 6
           Repeater {

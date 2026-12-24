@@ -19,7 +19,7 @@ Card {
   readonly property int sw: screen ? screen.width : 1280
   readonly property int sh: screen ? screen.height : 720
 
-  title: "Live TV"
+  title: Tr.t("Live TV")
   cw: full ? sw : Math.min(baseW, sw - 24)
   ch: full ? sh : Math.min(baseH, sh - 140)
   anchors { top: c.full; left: c.full; right: c.full; bottom: true }
@@ -149,11 +149,11 @@ Card {
 
   // header controls (sit in the chrome's title row, left of the close button)
   Row { anchors { right: parent.right; top: parent.top; topMargin: -42; rightMargin: 36 } spacing: 4
-    Pill { height: 22; label: refresher.busy ? "Updating…" : "↻ Update"; onClicked: c.update() }
+    Pill { height: 22; label: refresher.busy ? Tr.t("Updating…") : Tr.t("↻ Update"); onClicked: c.update() }
     Pill { height: 22; label: "S"; accent: c.size === "s" && !c.full; onClicked: c.setSize("s") }
     Pill { height: 22; label: "M"; accent: c.size === "m" && !c.full; onClicked: c.setSize("m") }
     Pill { height: 22; label: "L"; accent: c.size === "l" && !c.full; onClicked: c.setSize("l") }
-    Pill { height: 22; label: c.full ? "⤡ Exit full" : "⤢ Full"; accent: c.full; onClicked: c.full = !c.full }
+    Pill { height: 22; label: c.full ? Tr.t("⤡ Exit full") : Tr.t("⤢ Full"); accent: c.full; onClicked: c.full = !c.full }
   }
 
   Loader {
@@ -203,7 +203,7 @@ Card {
               onTextChanged: c.query = text
               Keys.onEscapePressed: { if (text !== "") text = ""; stage.forceActiveFocus() }
               Keys.onReturnPressed: if (c.shown.length) c.play(c.shown[0])
-              Text { visible: !q.text; anchors.verticalCenter: parent.verticalCenter; text: "⌕  Search channels"; color: "#73ffffff"; font.pixelSize: 13 } }
+              Text { visible: !q.text; anchors.verticalCenter: parent.verticalCenter; text: Tr.t("⌕  Search channels"); color: "#73ffffff"; font.pixelSize: 13 } }
           }
           Flow {
             width: parent.width; spacing: 5
@@ -251,8 +251,8 @@ Card {
               anchors.centerIn: parent; width: parent.width - 20; spacing: 8
               visible: c.shown.length === 0
               Text { width: parent.width; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.Wrap; color: "#b3ffffff"; font.pixelSize: 12
-                text: !c.haveCache ? "No channel list on this computer yet." : c.group === "★" ? "No favorites yet — tap ☆ on a channel." : "No channels match." }
-              Pill { visible: !c.haveCache; anchors.horizontalCenter: parent.horizontalCenter; accent: true; label: refresher.busy ? "Downloading…" : "Download channel list"; onClicked: c.update() }
+                text: !c.haveCache ? Tr.t("No channel list on this computer yet.") : c.group === "★" ? Tr.t("No favorites yet — tap ☆ on a channel.") : Tr.t("No channels match.") }
+              Pill { visible: !c.haveCache; anchors.horizontalCenter: parent.horizontalCenter; accent: true; label: refresher.busy ? Tr.t("Downloading…") : Tr.t("Download channel list"); onClicked: c.update() }
             }
           }
           Text { id: foot; width: parent.width; elide: Text.ElideRight; color: "#73ffffff"; font.pixelSize: 11
@@ -273,11 +273,11 @@ Card {
           anchors.centerIn: parent; spacing: 10; visible: c.current === null && !c.showGuide
           Text { anchors.horizontalCenter: parent.horizontalCenter; text: "📺"; font.pixelSize: 46 }
           Text { anchors.horizontalCenter: parent.horizontalCenter; color: "#d9ffffff"; font.pixelSize: 14
-            text: c.channels.length ? "Pick a channel to start watching" : "Live TV — free public channels" }
+            text: c.channels.length ? Tr.t("Pick a channel to start watching") : Tr.t("Live TV — free public channels") }
           Pill { visible: c.lastChannel !== null; anchors.horizontalCenter: parent.horizontalCenter; accent: true
             label: c.lastChannel ? "▶  Resume " + c.lastChannel.name : ""; onClicked: c.play(c.lastChannel) }
           Pill { visible: c.lastChannel === null && c.channels.length > 0; anchors.horizontalCenter: parent.horizontalCenter; accent: true
-            label: "▶  Play " + (c.channels.length ? c.channels[0].name : ""); onClicked: c.play(c.channels[0]) }
+            label: Tr.t("▶  Play ") + (c.channels.length ? c.channels[0].name : ""); onClicked: c.play(c.channels[0]) }
           Text { visible: c.note !== ""; anchors.horizontalCenter: parent.horizontalCenter; width: Math.min(360, screenBox.width - 40); horizontalAlignment: Text.AlignHCenter
             wrapMode: Text.Wrap; color: "#ffb4b4"; font.pixelSize: 12; text: c.note }
         }
@@ -289,7 +289,7 @@ Card {
           width: Math.min(screenBox.width - 40, pm.implicitWidth + 34); height: pm.implicitHeight + 24; radius: 12
           color: c.problem !== "" ? "#e63a1c1c" : "#d91a1c26"; border.color: "#33ffffff"
           Text { id: pm; anchors.centerIn: parent; width: parent.width - 30; wrapMode: Text.Wrap; horizontalAlignment: Text.AlignHCenter; color: "#ffffff"; font.pixelSize: 13
-            text: c.problem !== "" ? c.problem : (c.current && c.srcIdx > 0 ? "Trying backup feed " + (c.srcIdx + 1) + "…" : "Tuning…") }
+            text: c.problem !== "" ? c.problem : (c.current && c.srcIdx > 0 ? "Trying backup feed " + (c.srcIdx + 1) + "…" : Tr.t("Tuning…")) }
         }
 
         // what's on
@@ -301,7 +301,7 @@ Card {
             id: gl
             anchors.fill: parent; anchors.margins: 10; clip: true; spacing: 4
             model: c.shown.filter(function (ch) { return !!c.guide[ch.id] })
-            header: Text { text: "What's on"; color: "#ffffff"; font.pixelSize: 14; font.weight: Font.DemiBold; bottomPadding: 8 }
+            header: Text { text: Tr.t("What's on"); color: "#ffffff"; font.pixelSize: 14; font.weight: Font.DemiBold; bottomPadding: 8 }
             delegate: Row {
               required property var modelData
               readonly property var nn: c.nowNext(modelData.id, c.tick)
@@ -328,7 +328,7 @@ Card {
           Column {
             anchors { left: parent.left; leftMargin: 14; right: remote.left; rightMargin: 10; verticalCenter: parent.verticalCenter }
             readonly property var nn: c.current ? c.nowNext(c.current.id, c.tick) : null
-            Text { textFormat: Text.PlainText; width: parent.width; text: c.current ? c.current.name : "Live TV"; color: "#ffffff"; font.pixelSize: 14; font.weight: Font.DemiBold; elide: Text.ElideRight }
+            Text { textFormat: Text.PlainText; width: parent.width; text: c.current ? c.current.name : Tr.t("Live TV"); color: "#ffffff"; font.pixelSize: 14; font.weight: Font.DemiBold; elide: Text.ElideRight }
             Text { width: parent.width; elide: Text.ElideRight; color: "#b3ffffff"; font.pixelSize: 12
               text: parent.nn && parent.nn.now ? "▶ " + parent.nn.now[2] + "  ·  " + c.hhmm(parent.nn.now[0]) + "–" + c.hhmm(parent.nn.now[1])
                     : (c.current ? c.current.group : "↑ ↓ channel   M mute   F full   G what's on") }

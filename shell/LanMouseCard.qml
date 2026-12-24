@@ -10,7 +10,7 @@ import Quickshell.Io
 Card {
   id: lm
   required property var root
-  title: "Share mouse & keyboard"
+  title: Tr.t("Share mouse & keyboard")
   cw: 470
   ch: Math.min(780, Math.max(460, (Quickshell.screens.length ? Quickshell.screens[0].height : 900) - 220))
 
@@ -121,7 +121,7 @@ Card {
       TextEdit { id: tx; x: 8; y: 7; width: parent.width - 16; text: cb.code; readOnly: true; selectByMouse: true; wrapMode: TextEdit.WrapAnywhere
         color: "#d8e6ff"; font.family: "monospace"; font.pixelSize: 11 }
     }
-    Pill { visible: cb.copyable; x: cb.width - 60; width: 60; label: lm.copied === cb.code && cb.code !== "" ? "Copied" : "Copy"
+    Pill { visible: cb.copyable; x: cb.width - 60; width: 60; label: lm.copied === cb.code && cb.code !== "" ? Tr.t("Copied") : Tr.t("Copy")
       onClicked: lm.copy(cb.code) }
   }
 
@@ -144,21 +144,21 @@ Card {
         Rectangle { width: 10; height: 10; radius: 5; anchors.verticalCenter: parent.verticalCenter
           color: lm.running ? "#46d36b" : (lm.st === null ? "#888888" : "#ffb347") }
         Text { anchors.verticalCenter: parent.verticalCenter; color: "#ffffff"; font.pixelSize: 13
-          text: lm.st === null ? "Checking Lan Mouse…" : !lm.installed ? "Lan Mouse is not installed" : lm.running ? "Lan Mouse is running" + (lm.devs.length ? "" : " — no computers shared yet") : "Lan Mouse is not running" }
+          text: lm.st === null ? Tr.t("Checking Lan Mouse…") : !lm.installed ? Tr.t("Lan Mouse is not installed") : lm.running ? "Lan Mouse is running" + (lm.devs.length ? "" : " — no computers shared yet") : Tr.t("Lan Mouse is not running") }
       }
 
       // not installed
       Column { visible: lm.st !== null && !lm.installed; width: parent.width; spacing: 6
         Text { width: parent.width; wrapMode: Text.Wrap; color: "#ccffffff"; font.pixelSize: 13
-          text: "Share your mouse and keyboard with another computer on your network. This needs the free Lan Mouse program. SnapDock never downloads or installs it for you — run this in a terminal:" }
-        Text { text: "Install Lan Mouse"; color: "#4CC2FF"; font.pixelSize: 13; font.weight: Font.DemiBold }
+          text: Tr.t("Share your mouse and keyboard with another computer on your network. This needs the free Lan Mouse program. SnapDock never downloads or installs it for you — run this in a terminal:") }
+        Text { text: Tr.t("Install Lan Mouse"); color: "#4CC2FF"; font.pixelSize: 13; font.weight: Font.DemiBold }
         CodeBox { code: lm.st ? lm.st.install_cmd : "" }
       }
 
       // installed but daemon down
       Column { visible: lm.installed && !lm.running; width: parent.width; spacing: 6
         Text { width: parent.width; wrapMode: Text.Wrap; color: "#ff8080"; font.pixelSize: 12; text: lm.st && lm.st.daemon.error ? lm.st.daemon.error : "" }
-        Text { text: "Start it with this command (SnapDock does not start it behind your back):"; color: "#ccffffff"; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+        Text { text: Tr.t("Start it with this command (SnapDock does not start it behind your back):"); color: "#ccffffff"; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
         CodeBox { code: lm.st ? lm.st.start_cmd : "" }
       }
 
@@ -218,7 +218,7 @@ Card {
             width: modelData.w * pic.sc - 2; height: modelData.h * pic.sc - 2
             radius: 4; color: "#1c2a3d"; border.color: "#4CC2FF"; border.width: 1
             Column { anchors.centerIn: parent; spacing: 0
-              Text { anchors.horizontalCenter: parent.horizontalCenter; text: "This computer"; color: "#ffffff"; font.pixelSize: 10; visible: parent.parent.width > 70 && index === 0
+              Text { anchors.horizontalCenter: parent.horizontalCenter; text: Tr.t("This computer"); color: "#ffffff"; font.pixelSize: 10; visible: parent.parent.width > 70 && index === 0
                 font.weight: Font.DemiBold }
               Text { textFormat: Text.PlainText; anchors.horizontalCenter: parent.horizontalCenter; text: modelData.name + " " + modelData.w + "×" + modelData.h; color: "#99ffffff"; font.pixelSize: 9; visible: parent.parent.width > 70 }
             }
@@ -240,16 +240,16 @@ Card {
       // ---- take the mouse back ----
       Column { visible: lm.running; width: parent.width; spacing: 4
         Row { spacing: 10
-          Pill { accent: true; label: "Take the mouse back"; onClicked: lm.takeBack() }
+          Pill { accent: true; label: Tr.t("Take the mouse back"); onClicked: lm.takeBack() }
           Text { anchors.verticalCenter: parent.verticalCenter; color: "#99ffffff"; font.pixelSize: 11; width: 270; wrapMode: Text.Wrap
-            text: "Switches every shared computer off. Stuck on the other screen? Press " + (lm.st ? lm.st.hotkey : "Ctrl+Shift+Super+Alt") + " together." }
+            text: Tr.t("Switches every shared computer off. Stuck on the other screen? Press ") + (lm.st ? lm.st.hotkey : Tr.t("Ctrl+Shift+Super+Alt")) + " together." }
         }
       }
 
       // ---- shared computers ----
       Column {
         visible: lm.running; width: parent.width; spacing: 6
-        Text { color: "#77ffffff"; font.pixelSize: 11; text: lm.devs.length ? "Shared computers" : "No computers yet. Sharing stays off until you add one and confirm its fingerprint on both computers." }
+        Text { color: "#77ffffff"; font.pixelSize: 11; text: lm.devs.length ? Tr.t("Shared computers") : Tr.t("No computers yet. Sharing stays off until you add one and confirm its fingerprint on both computers.") }
         Repeater {
           model: lm.devs
           delegate: Rectangle {
@@ -265,14 +265,14 @@ Card {
                   color: !modelData.active ? "#555a66" : modelData.connected === true ? "#46d36b" : "#ffb347" }
                 Text { x: 18; anchors.verticalCenter: parent.verticalCenter; color: "#ffffff"; font.pixelSize: 13; font.weight: Font.DemiBold; text: modelData.host }
                 Text { x: 24 + 9 * Math.min(modelData.host.length, 18); anchors.verticalCenter: parent.verticalCenter; color: "#88ffffff"; font.pixelSize: 11
-                  text: (modelData.ips.length ? modelData.ips[0] : "no IP") + ":" + modelData.port + "  ·  " + (!modelData.active ? "off" : modelData.connected === true ? "connected" : "waiting for it") }
+                  text: (modelData.ips.length ? modelData.ips[0] : "no IP") + ":" + modelData.port + "  ·  " + (!modelData.active ? Tr.t("off") : modelData.connected === true ? Tr.t("connected") : Tr.t("waiting for it")) }
                 Pill { anchors { right: sw.left; rightMargin: 10; verticalCenter: parent.verticalCenter } height: 24
-                  label: lm.confirmId === String(modelData.id) ? "Really remove?" : "Remove"
+                  label: lm.confirmId === String(modelData.id) ? Tr.t("Really remove?") : Tr.t("Remove")
                   onClicked: lm.removeDev(modelData.id) }
                 Sw { id: sw; anchors { right: parent.right; verticalCenter: parent.verticalCenter } on: modelData.active; onFlipped: function(v) { lm.toggleDev(modelData.id, v) } }
               }
               Row { spacing: 5
-                Text { anchors.verticalCenter: parent.verticalCenter; color: "#88ffffff"; font.pixelSize: 11; text: "Sits on the" }
+                Text { anchors.verticalCenter: parent.verticalCenter; color: "#88ffffff"; font.pixelSize: 11; text: Tr.t("Sits on the") }
                 Repeater {
                   model: lm.st ? lm.st.sides : []
                   delegate: Pill { required property string modelData
@@ -283,7 +283,7 @@ Card {
               }
               Column { visible: modelData.active && modelData.connected !== true; width: parent.width; spacing: 4
                 Text { width: parent.width; wrapMode: Text.Wrap; color: "#99ffffff"; font.pixelSize: 11
-                  text: "Not reachable yet. Check Lan Mouse is running there and, if you use the ufw firewall, run this on this computer (SnapDock never runs sudo):" }
+                  text: Tr.t("Not reachable yet. Check Lan Mouse is running there and, if you use the ufw firewall, run this on this computer (SnapDock never runs sudo):") }
                 CodeBox { code: modelData.ufw ? modelData.ufw : "" }
               }
             }
@@ -294,36 +294,36 @@ Card {
       // ---- add a computer ----
       Column {
         visible: lm.running; width: parent.width; spacing: 6
-        Pill { label: lm.adding ? "Close" : "Add a computer"; accent: !lm.adding; onClicked: lm.adding = !lm.adding }
+        Pill { label: lm.adding ? Tr.t("Close") : Tr.t("Add a computer"); accent: !lm.adding; onClicked: lm.adding = !lm.adding }
         Column {
           visible: lm.adding; width: parent.width; spacing: 6
           Text { width: parent.width; wrapMode: Text.Wrap; color: "#ccffffff"; font.pixelSize: 12
-            text: "1. Give the other computer this computer's fingerprint (it proves it is you):" }
+            text: Tr.t("1. Give the other computer this computer's fingerprint (it proves it is you):") }
           CodeBox { code: lm.thisFp; copyable: lm.st && lm.st.has_wl_copy && lm.thisFp !== "" }
-          Text { visible: lm.st && !lm.st.has_wl_copy; color: "#99ffffff"; font.pixelSize: 11; text: "wl-copy is not installed, so there is no Copy button: select the text and copy it." }
+          Text { visible: lm.st && !lm.st.has_wl_copy; color: "#99ffffff"; font.pixelSize: 11; text: Tr.t("wl-copy is not installed, so there is no Copy button: select the text and copy it.") }
           Text { width: parent.width; wrapMode: Text.Wrap; color: "#ccffffff"; font.pixelSize: 12
-            text: "2. On the other computer, run this one line (SnapDock can only trust the other side from here — it can't reach into that computer):" }
+            text: Tr.t("2. On the other computer, run this one line (SnapDock can only trust the other side from here — it can't reach into that computer):") }
           CodeBox { code: lm.authCmd }
           Text { width: parent.width; wrapMode: Text.Wrap; color: "#ccffffff"; font.pixelSize: 12
-            text: "3. Fill in the other computer, then Add. Its fingerprint is shown by Lan Mouse there; any capitalisation works, it is saved in lower case." }
+            text: Tr.t("3. Fill in the other computer, then Add. Its fingerprint is shown by Lan Mouse there; any capitalisation works, it is saved in lower case.") }
           Field { id: nameIn; width: parent.width; hint: "Name (e.g. devpc)"; bad: text.length > 0 && !lm.nameOk }
           Field { id: ipIn; width: parent.width; hint: "Its IP address"; bad: text.length > 0 && !lm.ipOk
             onTextChanged: { lm.myIp = ""; if (lm.ipOk) ipTimer.restart() } }
           Field { id: fpIn; width: parent.width; hint: "Its fingerprint (aa:bb:cc:… 32 pairs)"; bad: text.length > 0 && lm.theirFp === "" }
-          Text { visible: lm.theirFp !== ""; width: parent.width; wrapMode: Text.WrapAnywhere; color: "#88ffffff"; font.pixelSize: 10; font.family: "monospace"; text: "will be saved as " + lm.theirFp }
+          Text { visible: lm.theirFp !== ""; width: parent.width; wrapMode: Text.WrapAnywhere; color: "#88ffffff"; font.pixelSize: 10; font.family: "monospace"; text: Tr.t("will be saved as ") + lm.theirFp }
           Row { spacing: 5
-            Text { anchors.verticalCenter: parent.verticalCenter; color: "#88ffffff"; font.pixelSize: 11; text: "It sits on the" }
+            Text { anchors.verticalCenter: parent.verticalCenter; color: "#88ffffff"; font.pixelSize: 11; text: Tr.t("It sits on the") }
             Repeater { model: lm.st ? lm.st.sides : []
               delegate: Pill { required property string modelData; height: 24
                 label: ({ left: "← left", right: "right →", top: "↑ top", bottom: "↓ bottom" })[modelData]; accent: lm.newSide === modelData
                 onClicked: lm.newSide = modelData } }
           }
-          Pill { accent: true; opacity: lm.nameOk && lm.ipOk && lm.theirFp !== "" ? 1 : 0.4; label: "Add this computer"
+          Pill { accent: true; opacity: lm.nameOk && lm.ipOk && lm.theirFp !== "" ? 1 : 0.4; label: Tr.t("Add this computer")
             onClicked: if (lm.nameOk && lm.ipOk && lm.theirFp !== "") lm.addComputer() }
           Text { width: parent.width; wrapMode: Text.Wrap; color: "#ccffffff"; font.pixelSize: 12
-            text: "4. Firewall. If either computer uses ufw, each one needs a rule that needs your password, so you run it. On this computer:" }
+            text: Tr.t("4. Firewall. If either computer uses ufw, each one needs a rule that needs your password, so you run it. On this computer:") }
           CodeBox { code: lm.ufwHere !== "" ? lm.ufwHere : "sudo ufw allow from <its IP> to any port " + lm.thisPort + " proto udp"; copyable: lm.ufwHere !== "" }
-          Text { width: parent.width; wrapMode: Text.Wrap; color: "#ccffffff"; font.pixelSize: 12; text: "On the other computer:" }
+          Text { width: parent.width; wrapMode: Text.Wrap; color: "#ccffffff"; font.pixelSize: 12; text: Tr.t("On the other computer:") }
           CodeBox { code: lm.ufwThere !== "" ? lm.ufwThere : "sudo ufw allow from <this computer's IP> to any port 4242 proto udp"; copyable: lm.ufwThere !== "" }
         }
       }
@@ -332,7 +332,7 @@ Card {
       Column {
         visible: lm.installed; width: parent.width; spacing: 6
         Item { width: parent.width; height: 24
-          Text { anchors.verticalCenter: parent.verticalCenter; color: "#ffffff"; font.pixelSize: 13; text: "Start Lan Mouse when I log in" }
+          Text { anchors.verticalCenter: parent.verticalCenter; color: "#ffffff"; font.pixelSize: 13; text: Tr.t("Start Lan Mouse when I log in") }
           Sw { anchors { right: parent.right; verticalCenter: parent.verticalCenter }
             on: lm.st ? (lm.st.autostart.on || lm.st.autostart.other_unit !== null) : false
             enabledSw: lm.st !== null && lm.st.autostart.other_unit === null
@@ -340,7 +340,7 @@ Card {
         }
         Text { width: parent.width; wrapMode: Text.Wrap; color: "#99ffffff"; font.pixelSize: 11; text: lm.st ? lm.st.autostart.note : "" }
         Text { visible: lm.st !== null && lm.st.autostart.other_unit === null; color: "#77ffffff"; font.pixelSize: 11
-          text: "The file this switch writes (" + (lm.st ? lm.st.autostart.unit_path : "") + "):" }
+          text: Tr.t("The file this switch writes (") + (lm.st ? lm.st.autostart.unit_path : "") + "):" }
         CodeBox { visible: lm.st !== null && lm.st.autostart.other_unit === null; code: lm.st ? lm.st.autostart.unit_text : ""; copyable: false }
       }
 

@@ -20,13 +20,13 @@ Rectangle {
     Text { width: parent.width; wrapMode: Text.Wrap; color: "#ffcf8a"; font.pixelSize: 13; font.weight: Font.DemiBold
            text: vc.st ? vc.st.prompt : "" }
     Text { width: parent.width; wrapMode: Text.Wrap; color: "#ddd"; font.pixelSize: 11
-           text: "Only a short recording (up to 12 seconds) is sent, only while you hold the microphone, over a secure connection, with your own key from Settings. Nothing is sent until you also add that key." }
+           text: Tr.t("Only a short recording (up to 12 seconds) is sent, only while you hold the microphone, over a secure connection, with your own key from Settings. Nothing is sent until you also add that key.") }
     Row { spacing: 8
-      Rectangle { width: 70; height: 30; radius: 15; color: "#2457d6"; Text { anchors.centerIn: parent; text: "Yes"; color: "#fff"; font.pixelSize: 12 }
+      Rectangle { width: 70; height: 30; radius: 15; color: "#2457d6"; Text { anchors.centerIn: parent; text: Tr.t("Yes"); color: "#fff"; font.pixelSize: 12 }
         MouseArea { anchors.fill: parent; onClicked: vc.answer("cloud") } }
       Rectangle { width: 70; height: 30; radius: 15; color: "#33ffffff"; Text { anchors.centerIn: parent; text: "No"; color: "#fff"; font.pixelSize: 12 }
         MouseArea { anchors.fill: parent; onClicked: vc.answer("no-cloud") } }
-      Rectangle { width: 130; height: 30; radius: 15; color: "#33ffffff"; Text { anchors.centerIn: parent; text: "Use typing only"; color: "#fff"; font.pixelSize: 12 }
+      Rectangle { width: 130; height: 30; radius: 15; color: "#33ffffff"; Text { anchors.centerIn: parent; text: Tr.t("Use typing only"); color: "#fff"; font.pixelSize: 12 }
         MouseArea { anchors.fill: parent; onClicked: vc.answer("typing") } }
     }
   }

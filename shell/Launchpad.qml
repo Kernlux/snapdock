@@ -162,7 +162,7 @@ PanelWindow {
             text: win.query
             onTextChanged: { win.query = text; win.onQuery() }
             Keys.onEscapePressed: { if (win.micCancel()) return; if (text.length > 0) text = ""; else win.open = false }
-            Text { anchors.fill: parent; verticalAlignment: Text.AlignVCenter; color: "#66ffffff"; font.pixelSize: 16; text: "Search apps, files, pictures, documents, AI sessions…"; visible: searchField.text === "" }
+            Text { anchors.fill: parent; verticalAlignment: Text.AlignVCenter; color: "#66ffffff"; font.pixelSize: 16; text: Tr.t("Search apps, files, pictures, documents, AI sessions…"); visible: searchField.text === "" }
           }
         }
         Rectangle {   // not set up yet: one click turns voice search on and says what is missing
@@ -247,9 +247,9 @@ PanelWindow {
               if (m.button !== Qt.RightButton) { win.launch(modelData); return }
               var pos = mapToItem(ctxl, m.x, m.y), id = modelData.id
               ctxl.show(pos.x, pos.y, modelData.name, [
-                { label: "Open", run: function() { win.launch(modelData) } },
-                { label: "Pin to the dock", run: function() { win.root.settingsCmd(["pin", id]); win.open = false } },
-                { label: "Unpin from the dock", run: function() { win.root.settingsCmd(["unpin", id]) } }
+                { label: Tr.t("Open"), run: function() { win.launch(modelData) } },
+                { label: Tr.t("Pin to the dock"), run: function() { win.root.settingsCmd(["pin", id]); win.open = false } },
+                { label: Tr.t("Unpin from the dock"), run: function() { win.root.settingsCmd(["unpin", id]) } }
               ])
             } }
         }

@@ -33,6 +33,34 @@ Item {
   property var shifts: []                  // current x shift per cell
   property int version: 0                  // bumps when the cell list is rebuilt (cells re-read their index)
   property bool moving: false
+  signal relaid()                          // the dock changed its layout while the pointer was on it and the lens has re-read it: the dock re-reads the pointer
+
+  // THE DOCK DOES RE-FLOW WHILE IT IS HOVERED: a window opens or closes (an icon appears or goes), the row shrinks its icons to fit the screen, a badge or the
+  // weather changes a tile's width. The lens works from a snapshot of the resting layout, so a snapshot that is out of date moves every icon by the wrong
+  // amount (icons drawn on top of each other, the dock "going left and right on its own", the ends out of reach). So the snapshot is re-read as soon as the live layout
+  // differs from it: at once when the row's width or children change (after a short settle), and by a cheap check at most every 120 ms while the pointer moves.
+  property double _lastCheck: 0
+  function layoutChanged() {
+    var kids = row ? row.children : [], k = 0
+    for (var i = 0; i < kids.length; i++) {
+      var it = kids[i]
+      if (!it.visible || it.width <= 0) continue
+      if (k >= _cells.length || _cells[k] !== it || Math.abs(it.width - _w0[k]) > 0.5 || Math.abs(restX(it) - _c0[k]) > 0.75) return true
+      k++
+    }
+    return k !== _cells.length
+  }
+  function resnap() {
+    if (_c0.length === 0 || pointerX < -9999 || !active) return
+    snapshot()
+    var t = compute(pointerX); _ts = t.s; _tx = t.x; wake(); relaid()
+  }
+  Timer { id: settleT; interval: 90; onTriggered: lens.resnap() }
+  Connections {
+    target: lens.row
+    function onWidthChanged() { if (lens._c0.length) settleT.restart() }
+    function onChildrenChanged() { if (lens._c0.length) settleT.restart() }
+  }
 
   property var _cells: []
   property var _ts: []
@@ -45,13 +73,17 @@ Item {
   function sOf(i) { return i >= 0 && i < scales.length ? scales[i] : 1 }
   function xOf(i) { return i >= 0 && i < shifts.length ? shifts[i] : 0 }
 
+  // Where a cell RESTS (its layout slot), in `ref`. Never mapToItem(the cell): a separator or tile that carries its own sideways shift would report
+  // the shifted place, and a snapshot taken while the lens is working would then be wrong.
+  function restX(it) { return row.mapToItem(ref, it.x + it.width / 2, 0).x }
+
   // Read the resting geometry. Done once when the pointer arrives; the dock does not re-flow while it is hovered.
   function snapshot() {
     var kids = row ? row.children : [], cs = [], c = [], w = []
     for (var i = 0; i < kids.length; i++) {
       var it = kids[i]
       if (!it.visible || it.width <= 0) continue          // Repeater objects themselves are 0 wide: skipped
-      cs.push(it); c.push(it.mapToItem(ref, it.width / 2, 0).x); w.push(it.width)
+      cs.push(it); c.push(restX(it)); w.push(it.width)
     }
     var g = []
     for (var j = 0; j < cs.length; j++) g.push(j + 1 < cs.length ? (c[j + 1] - c[j]) - (w[j] + w[j + 1]) / 2 : 0)
@@ -146,6 +178,7 @@ Item {
       return
     }
     if (_c0.length === 0) snapshot()
+    else { var now = Date.now(); if (now - _lastCheck > 120) { _lastCheck = now; if (layoutChanged()) { snapshot(); settleT.restart() } } }
     var t = compute(pointerX); _ts = t.s; _tx = t.x; wake()
   }
   onZoomChanged: { if (!active) reset() }

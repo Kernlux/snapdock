@@ -13,7 +13,7 @@ import Quickshell.Io
 Card {
   id: hc
   required property var root
-  title: "Help"
+  title: Tr.t("Help")
   cw: 460; ch: Math.min(700, (Quickshell.screens.length ? Quickshell.screens[0].height : 900) - 160)
 
   property string q: ""
@@ -77,7 +77,7 @@ Card {
           onTextChanged: { hc.q = text; deb.restart() }
           Keys.onReturnPressed: { if (hc.helperReady || hc.st) hc.ask(false); }
           Keys.onEscapePressed: { if (hc.listening) { cmdCancel.run(["sd-voice", "cancel"]); return } if (text.length > 0) text = ""; else hc.open = false }
-          Text { anchors.fill: parent; verticalAlignment: Text.AlignVCenter; color: "#66ffffff"; font.pixelSize: 14; visible: box.text.length === 0 && !box.activeFocus; text: "Search the guide, or ask a question" }
+          Text { anchors.fill: parent; verticalAlignment: Text.AlignVCenter; color: "#66ffffff"; font.pixelSize: 14; visible: box.text.length === 0 && !box.activeFocus; text: Tr.t("Search the guide, or ask a question") }
         }
       }
       Rectangle {   // hold to talk
@@ -88,7 +88,7 @@ Card {
       }
       Rectangle {
         width: 82; height: 38; radius: 19; color: ask.containsMouse ? "#2f6bff" : "#2457d6"; opacity: hc.q.trim().length > 1 ? 1 : 0.5
-        Text { anchors.centerIn: parent; text: "Ask"; color: "#fff"; font.pixelSize: 13; font.weight: Font.DemiBold }
+        Text { anchors.centerIn: parent; text: Tr.t("Ask"); color: "#fff"; font.pixelSize: 13; font.weight: Font.DemiBold }
         MouseArea { id: ask; anchors.fill: parent; hoverEnabled: true; onClicked: hc.ask(false) }
       }
     }
@@ -99,7 +99,7 @@ Card {
     // status line: what "Ask" will do
     Text {
       width: parent.width; wrapMode: Text.Wrap; font.pixelSize: 11; color: hc.listening && hc.voiceSt && hc.voiceSt.active === "cloud" ? "#ffb347" : "#88ffffff"
-      text: hc.listening ? (hc.voiceSt && hc.voiceSt.active === "cloud" ? "Listening… your voice is sent to " + hc.voiceSt.who + " when you let go. Esc cancels." : "Listening… on this computer. Esc cancels.")
+      text: hc.listening ? (hc.voiceSt && hc.voiceSt.active === "cloud" ? "Listening… your voice is sent to " + hc.voiceSt.who + " when you let go. Esc cancels." : Tr.t("Listening… on this computer. Esc cancels."))
           : hc.thinking ? "Thinking…" : hc.note !== "" ? hc.note
           : hc.st === null ? ""
           : hc.helperReady ? (hc.st.leaves_computer ? "Helper is on (" + hc.st.who + "). Your question and a few guide paragraphs leave this computer only after you press Send."
@@ -118,9 +118,9 @@ Card {
         Text { width: parent.width; wrapMode: Text.Wrap; color: "#ddd"; font.pixelSize: 11; maximumLineCount: 7; elide: Text.ElideRight
                text: hc.pending && hc.pending.preview ? "Your question: " + hc.q.trim() + "\n+ " + Math.max(1, Math.round(hc.pending.preview.chars / 1000)) + " KB of text from the SnapDock guide.\nNo files, settings, names or paths." : "" }
         Row { spacing: 8
-          Rectangle { width: 90; height: 30; radius: 15; color: "#2457d6"; Text { anchors.centerIn: parent; text: "Send"; color: "#fff"; font.pixelSize: 12 }
+          Rectangle { width: 90; height: 30; radius: 15; color: "#2457d6"; Text { anchors.centerIn: parent; text: Tr.t("Send"); color: "#fff"; font.pixelSize: 12 }
             MouseArea { anchors.fill: parent; onClicked: { hc.pending = null; hc.ask(true) } } }
-          Rectangle { width: 110; height: 30; radius: 15; color: "#33ffffff"; Text { anchors.centerIn: parent; text: "Don't send"; color: "#fff"; font.pixelSize: 12 }
+          Rectangle { width: 110; height: 30; radius: 15; color: "#33ffffff"; Text { anchors.centerIn: parent; text: Tr.t("Don't send"); color: "#fff"; font.pixelSize: 12 }
             MouseArea { anchors.fill: parent; onClicked: { var d = hc.pending; hc.pending = null; hc.answer = d } } }
         }
       }
@@ -160,14 +160,14 @@ Card {
             }
           }
           Text { visible: hc.results.length === 0 && hc.q.trim().length > 1 && !hc.thinking; width: rcol.width; wrapMode: Text.Wrap; color: "#99ffffff"; font.pixelSize: 12
-                 text: "Nothing in the guide matches. Try other words, like “snap”, “radio”, “monitor” or “screenshot”." }
+                 text: Tr.t("Nothing in the guide matches. Try other words, like “snap”, “radio”, “monitor” or “screenshot”.") }
         }
       }
       Column {
         visible: hc.page !== ""
         anchors.fill: parent; spacing: 6
         Row { spacing: 8
-          Rectangle { width: 70; height: 28; radius: 14; color: "#33ffffff"; Text { anchors.centerIn: parent; text: "‹ Back"; color: "#fff"; font.pixelSize: 12 }
+          Rectangle { width: 70; height: 28; radius: 14; color: "#33ffffff"; Text { anchors.centerIn: parent; text: Tr.t("‹ Back"); color: "#fff"; font.pixelSize: 12 }
             MouseArea { anchors.fill: parent; onClicked: hc.page = "" } }
           Text { anchors.verticalCenter: parent.verticalCenter; text: hc.pageTitle; color: "#fff"; font.pixelSize: 14; font.weight: Font.DemiBold }
         }

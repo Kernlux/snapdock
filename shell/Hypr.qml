@@ -9,6 +9,7 @@ import "snaplib.js" as Snap
 
 QtObject {
   id: hy
+  property double lastDispAt: 0   // when this dock last asked the compositor to do something (window events right after that are ours, not a person dragging)
   property var minSrc: ({})   // address -> source workspace (restore-from-minimize)
 
   function log(m) { console.log("[snapdock] " + m) }
@@ -24,8 +25,11 @@ QtObject {
     if (typeof req !== "string" || req.length > 400 || !/^hl\.dsp\.[a-z_.]+\(\{[^;\n\r`\\]*\}\)$/.test(req) || /hl\.(exec|dispatch|plugin|eval|bind|config)|os\.|io\.|require|load|dofile/.test(req.replace(/^hl\.dsp\./, ""))) {
       log("hypr: REFUSED a dispatch that did not look like one of ours: " + String(req).substring(0, 80)); return
     }
-    Hyprland.dispatch(req); log("hypr: " + req)
+    lastDispAt = Date.now(); Hyprland.dispatch(req); log("hypr: " + req); refreshSoon.restart()
   }
+  // anything the dock moves, snaps or closes: read the windows again a moment later, so every window handle follows
+  property bool holdRefresh: false     // set while a window is being dragged: nothing may re-read the window list under the pointer
+  property Timer refreshSoon: Timer { interval: 220; onTriggered: { if (!hy.holdRefresh) Hyprland.refreshToplevels() } }
   function wsName() { return Hyprland.focusedWorkspace ? Hyprland.focusedWorkspace.name : "1" }
 
   function closeWin(t) {
@@ -116,6 +120,60 @@ QtObject {
       out.push({ name: o.name, id: o.id, x: o.x, y: o.y, width: o.width, height: o.height, scale: o.scale, transform: o.transform, reserved: o.reserved || [0, 0, 0, 0] })
     }
     return out
+  }
+  // ---- workspaces per screen ----
+  // Omarchy gives every screen its OWN workspaces 1-10 (a block of ten: first screen 1-10, next 11-20, ...). Which block a screen owns is in Omarchy's
+  // own state file; "workspace 2 on this screen" is block * 10 + 2. Read-only here: the file is data (a number, a connector name, an identity).
+  property var wsBlocks: ({})
+  readonly property string wsBlocksPath: (Quickshell.env("XDG_STATE_HOME") || ((Quickshell.env("HOME") || "") + "/.local/state")) + "/omarchy/monitors/workspaces"
+  property FileView _wsFile: FileView {
+    path: hy.wsBlocksPath
+    watchChanges: true
+    onFileChanged: reload()
+    onLoaded: {
+      var out = {}, ls = text().split("\n")
+      for (var i = 0; i < ls.length && i < 64; i++) {
+        var f = ls[i].split("\t")
+        if (f.length >= 2 && /^\d{1,3}$/.test(f[0]) && f[1] !== "" && safeMon(f[1]) !== "") out[f[1]] = parseInt(f[0])
+      }
+      hy.wsBlocks = out
+    }
+  }
+  function monitorBlock(name) {
+    if (wsBlocks[name] !== undefined) return wsBlocks[name]
+    var ms = Hyprland.monitors.values       // no entry in Omarchy's file (another desktop, a new screen): the block of the workspace the screen shows now
+    for (var i = 0; i < ms.length; i++) {
+      var o = ms[i].lastIpcObject
+      if (o && o.name === name && o.activeWorkspace && o.activeWorkspace.id > 0) return Math.floor((o.activeWorkspace.id - 1) / 10)
+    }
+    return 0
+  }
+  function slotId(monName, slot) { var n = parseInt(slot); return (n >= 1 && n <= 10) ? monitorBlock(monName) * 10 + n : -1 }
+  // the slot (1-10) the screen shows now, and how many windows each slot holds: what the drop strip draws
+  function slotsOf(monName) {
+    var b = monitorBlock(monName), out = [], ms = Hyprland.monitors.values, act = -1
+    for (var i = 0; i < ms.length; i++) { var o = ms[i].lastIpcObject; if (o && o.name === monName && o.activeWorkspace) act = o.activeWorkspace.id }
+    var ts = Hyprland.toplevels.values, cnt = {}
+    for (var j = 0; j < ts.length; j++) { var w = ts[j].lastIpcObject; if (w && w.mapped && w.workspace && w.workspace.id > 0) cnt[w.workspace.id] = (cnt[w.workspace.id] || 0) + 1 }
+    for (var k = 1; k <= 10; k++) { var id = b * 10 + k; out.push({ slot: k, id: id, n: cnt[id] || 0, active: id === act }) }
+    return out
+  }
+  // send a window to slot N of screen `monName` (the window's own screen when empty). follow = go there too.
+  function sendToSlot(t, monName, slot, follow) {
+    if (!t) return "no window"
+    var m = monName || (monitorOf(t) ? monitorOf(t).name : "")
+    var id = slotId(m, slot)
+    if (id < 1) return "bad workspace"
+    var a = addr(t); if (a === "") return "no window"
+    // like Omarchy's own "move window to workspace": a workspace of this screen's block that is sitting on ANOTHER screen is brought home first
+    var sm = safeMon(m)
+    var wsl = Hyprland.workspaces.values
+    for (var i = 0; i < wsl.length; i++) {
+      var wo = wsl[i].lastIpcObject
+      if (wo && wo.id === id && wo.monitor && wo.monitor !== m && sm !== "") { disp('hl.dsp.workspace.move({ workspace = "' + Math.round(id) + '", monitor = "' + sm + '" })'); break }
+    }
+    disp('hl.dsp.window.move({ workspace = "' + Math.round(id) + '", follow = ' + (follow ? "true" : "false") + ', window = "address:' + a + '" })')
+    return "sent to workspace " + slot + " (" + id + ") of " + m
   }
   function monitorByName(name) { var m = monitors(); for (var i = 0; i < m.length; i++) if (m[i].name === name) return m[i]; return null }
   // the monitor a window is on = the one holding its CENTRE (not the one Hyprland last assigned: that can be stale)

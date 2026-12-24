@@ -1,4 +1,5 @@
 singleton Where 1.0 Where.qml
+singleton Tr 1.0 Tr.qml
 CalcCard 1.0 CalcCard.qml
 CalendarCard 1.0 CalendarCard.qml
 Card 1.0 Card.qml
@@ -50,3 +51,6 @@ NeonRim 1.0 NeonRim.qml
 DockLookPicker 1.0 DockLookPicker.qml
 NeonRingRim 1.0 NeonRingRim.qml
 MenuLabel 1.0 MenuLabel.qml
+LooksCard 1.0 LooksCard.qml
+SlideCards 1.0 SlideCards.qml
+ThemesCard 1.0 ThemesCard.qml

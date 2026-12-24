@@ -69,7 +69,7 @@ PanelWindow {
     }
     Text {
       anchors { top: strip.bottom; left: parent.left; right: parent.right; bottom: parent.bottom; margins: 10; topMargin: 8 }
-      text: pin.note.text || "Nothing written yet"
+      text: pin.note.text || Tr.t("Nothing written yet")
       color: "#2a2410"; font.pixelSize: 13; wrapMode: Text.Wrap; elide: Text.ElideRight; maximumLineCount: 8
       MouseArea { anchors.fill: parent; onClicked: pin.card.openNote(pin.nid) }
     }

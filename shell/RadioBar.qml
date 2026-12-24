@@ -43,7 +43,7 @@ PanelWindow {
     Image { id: art; x: 4; anchors.verticalCenter: parent.verticalCenter; width: 18; height: 18; fillMode: Image.PreserveAspectFit; sourceSize: Qt.size(48, 48); asynchronous: true; source: rb.card.art(rb.card.station) }
     Text { id: line; anchors { left: art.right; leftMargin: 7; right: ctl.left; rightMargin: 6; verticalCenter: parent.verticalCenter } elide: Text.ElideRight
       color: "#ffffff"; font.pixelSize: 11; font.weight: Font.DemiBold
-      text: (rb.card.playing ? "\u25cf " : "") + (rb.card.nowLine || rb.card.station.name || "1UP Radio") + (rb.card.nowTitle ? "  \u00b7  " + rb.card.nowTitle : "") }
+      text: (rb.card.playing ? "\u25cf " : "") + (rb.card.nowLine || rb.card.station.name || Tr.t("1UP Radio")) + (rb.card.nowTitle ? "  \u00b7  " + rb.card.nowTitle : "") }
     // drag along the bar
     MouseArea {
       id: grab; anchors.fill: parent; anchors.rightMargin: 78; cursorShape: pressed ? Qt.ClosedHandCursor : Qt.OpenHandCursor
