@@ -104,6 +104,7 @@ Card {
     ] },
     { id: "about", title: Tr.t("About"), rows: [
       { kind: "info", label: Tr.t("SnapDock 4.0 — no hooks, no root, no background installs"), kw: "version security" },
+      { kind: "info", label: Tr.t("License: MIT, Copyright (c) 2026 Kernlux Development Labs. Credits for third-party parts are in the THIRD-PARTY file next to the license."), kw: "licence license mit copyright credits third party open source" },
       { kind: "action", label: Tr.t("Open the log folder"), sub: Tr.t("if something looks wrong, this is where to look"), cmd: ["%BIN%/sd-launch", "--path", "%STATE%"], kw: "debug help" }
     ] }
   ]
