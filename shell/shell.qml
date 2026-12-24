@@ -726,7 +726,8 @@ ShellRoot {
   readonly property var brandApps: ({ "google-chrome": "chrome", "chromium": "chromium", "org.telegram.desktop": "telegram", "telegram": "telegram",
     "spotify": "spotify", "whatsapp": "whatsapp", "discord": "discord", "github-desktop": "github", "netflix": "netflix",
     "org.gnome.nautilus": "files", "claude": "claude", "com.openai.chatgpt": "chatgpt",
-    "marquee-socials": "marquee-socials" })
+    "marquee-socials": "marquee-socials",
+    "com.omarchystore.store": "omarchy-store", "omarchy-store": "omarchy-store", "omarchy-store-desktop": "omarchy-store" })
   readonly property var brandHosts: ({ "github.com": "github", "chatgpt.com": "chatgpt", "chat.openai.com": "chatgpt", "open.spotify.com": "spotify",
     "www.netflix.com": "netflix", "netflix.com": "netflix", "web.whatsapp.com": "whatsapp", "web.telegram.org": "telegram", "www.perplexity.ai": "perplexity",
     "perplexity.ai": "perplexity", "grok.com": "grok", "copilot.microsoft.com": "copilot", "maps.google.com": "google-maps", "www.google.com": "chrome" })

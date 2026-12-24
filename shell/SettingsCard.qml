@@ -431,7 +431,7 @@ Card {
             width: 52; height: 58; radius: 10
             color: on ? "#1a2a4a" : "#161a26"; border.width: on ? 2 : 1; border.color: on ? "#4c9bff" : "#33ffffff"
             Image { anchors.horizontalCenter: parent.horizontalCenter; y: 6; width: 30; height: 30; sourceSize: Qt.size(60, 60); smooth: true; asynchronous: true
-              source: ac.modelData.icon ? Quickshell.iconPath(ac.modelData.icon, true) : "" }
+              source: ac.modelData.icon ? (["com.omarchystore.Store", "omarchy-store", "omarchy-store-desktop"].indexOf(ac.modelData.icon) >= 0 ? Qt.resolvedUrl("icons/omarchy-store@128.png") : Quickshell.iconPath(ac.modelData.icon, true)) : "" }
             Text { textFormat: Text.PlainText; anchors.horizontalCenter: parent.horizontalCenter; y: 40; width: parent.width - 6; horizontalAlignment: Text.AlignHCenter; elide: Text.ElideRight; text: ac.modelData.name; color: "#fff"; font.pixelSize: 9 }
             Rectangle { visible: ac.on; x: parent.width - 16; y: 3; width: 13; height: 13; radius: 7; color: "#4c9bff"
               Text { anchors.centerIn: parent; text: "\u2713"; color: "#fff"; font.pixelSize: 9; font.weight: Font.Bold } }

@@ -229,7 +229,7 @@ PanelWindow {
             Image {
               anchors.horizontalCenter: parent.horizontalCenter
               width: grid.iconPx; height: grid.iconPx
-              source: modelData.icon ? Quickshell.iconPath(modelData.icon, true) : ""
+              source: modelData.icon ? (["com.omarchystore.Store", "omarchy-store", "omarchy-store-desktop"].indexOf(modelData.icon) >= 0 ? Qt.resolvedUrl("icons/omarchy-store@128.png") : Quickshell.iconPath(modelData.icon, true)) : ""
               sourceSize: Qt.size(128, 128)
               asynchronous: true; cache: true; smooth: true
               onStatusChanged: if (status === Image.Error) source = Qt.resolvedUrl("icons/app@64.png")
