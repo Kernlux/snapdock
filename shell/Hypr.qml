@@ -291,6 +291,55 @@ QtObject {
     var o = t.lastIpcObject; if (!o || !o.size || !u) return false
     return (o.fullscreen || 0) > 0 || (o.size[0] * o.size[1]) >= 0.8 * u.w * u.h
   }
+  // ---- two or more windows already open: a new TILED window opens under the floating / maximized ones and is never seen ----
+  // Acts only when the new window is really hidden (floating or fullscreen/maximized windows together cover >= 60% of it).
+  // Exactly two big windows are already there -> the three of them take the three zones of the screen (columns on a landscape screen,
+  // rows on a portrait one), in the order they sit on the screen, the new one last. More than two -> a layout the user built:
+  // the new window just comes up on top, centred, and takes focus. Never touches a window that is itself floating (a dialog).
+  function rectArea(o) { return (o && o.size) ? o.size[0] * o.size[1] : 0 }
+  function coveredFrac(a, list) {       // share of window a's area covered by the union of the windows in list (12 x 8 sample grid)
+    if (!a || !a.at || !a.size || a.size[0] <= 0 || a.size[1] <= 0) return 0
+    var n = 0, hit = 0, gx, gy, k
+    for (gx = 0; gx < 12; gx++) for (gy = 0; gy < 8; gy++) {
+      var px = a.at[0] + (gx + 0.5) * a.size[0] / 12, py = a.at[1] + (gy + 0.5) * a.size[1] / 8
+      n++
+      for (k = 0; k < list.length; k++) {
+        var b = list[k]
+        if (b && b.at && b.size && px >= b.at[0] && px < b.at[0] + b.size[0] && py >= b.at[1] && py < b.at[1] + b.size[1]) { hit++; break }
+      }
+    }
+    return n > 0 ? hit / n : 0
+  }
+  function autoThird(nt, others) {
+    var no = nt.lastIpcObject, u = usableRect(nt), mon = monitorOf(nt)
+    if (!u || !mon) return "no screen"
+    var big = [], over = [], i
+    for (i = 0; i < others.length; i++) {
+      var o = others[i].lastIpcObject
+      if (rectArea(o) >= 0.25 * u.w * u.h || (o.fullscreen || 0) > 0) big.push(others[i])
+      if (o.floating || (o.fullscreen || 0) > 0) over.push(o)
+    }
+    if (coveredFrac(no, over) < 0.6) return "new window is visible"
+    var portrait = Snap.shape(mon) === "portrait"
+    if (big.length === 2) {
+      big.sort(function(x, y) { var p = x.lastIpcObject.at, q = y.lastIpcObject.at; return portrait ? (p[1] - q[1]) : (p[0] - q[0]) })
+      for (i = 0; i < 2; i++) {
+        var fs = (big[i].lastIpcObject.fullscreen || 0)
+        if (fs === 1) disp('hl.dsp.window.fullscreen({ mode = "maximized", window = "address:' + addr(big[i]) + '" })')
+        else if (fs === 2) disp('hl.dsp.window.fullscreen({ mode = "fullscreen", window = "address:' + addr(big[i]) + '" })')
+      }
+      snapZone(big[0], "third1", mon.name); snapZone(big[1], "third2", mon.name); snapZone(nt, "third3", mon.name)
+      disp('hl.dsp.focus({ window = "address:' + addr(nt) + '" })')
+      return "three-zone"
+    }
+    // a bigger pile: do not rearrange it, only make sure the new window is seen
+    var w = Math.round(Math.min(u.w * 0.7, 1200)), h = Math.round(Math.min(u.h * 0.7, 900))
+    disp('hl.dsp.window.float({ action = "enable", window = "address:' + addr(nt) + '" })')
+    placeOn(nt, mon.name, Math.round(u.x + (u.w - w) / 2), Math.round(u.y + (u.h - h) / 2), w, h)
+    disp('hl.dsp.window.bring_to_top({ window = "address:' + addr(nt) + '" })')
+    disp('hl.dsp.focus({ window = "address:' + addr(nt) + '" })')
+    return "raised"
+  }
   // returns a short reason string (for logs/tests); acts only when it returns "paired"
   function autoHalve(newAddr, toplevels) {
     var nt = null, i
@@ -307,6 +356,7 @@ QtObject {
       if (o.workspace.id !== no.workspace.id || isMinimized(t)) continue
       others.push(t)
     }
+    if (others.length >= 2) return autoThird(nt, others)
     if (others.length !== 1) return "others=" + others.length
     var old = others[0], u = usableRect(nt)
     if (!u) return "no screen"

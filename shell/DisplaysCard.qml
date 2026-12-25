@@ -294,13 +294,13 @@ Card {
           onPositionChanged: function(m) {
             if (!pressed || map.dragName === "") return
             var nx = map.startX + (m.x - map.startMX) / map.sc, ny = map.startY + (m.y - map.startMY) / map.sc
-            var s = dc.snapped(map.dragName, nx, ny, 14 / map.sc)
+            var s = (m.modifiers & Qt.AltModifier) ? { x: Math.round(nx), y: Math.round(ny) } : dc.snapped(map.dragName, nx, ny, 14 / map.sc)
             dc.setDraft(map.dragName, s.x, s.y)
           }
           onReleased: map.dragName = ""
         }
         Keys.onPressed: function(e) {
-          var st = (e.modifiers & Qt.ShiftModifier) ? 100 : 10
+          var st = (e.modifiers & Qt.AltModifier) ? 1 : ((e.modifiers & Qt.ShiftModifier) ? 100 : 10)    // Alt = 1 pixel, plain = 10, Shift = 100
           if (e.key === Qt.Key_Up) { dc.nudge(0, -st); e.accepted = true }
           else if (e.key === Qt.Key_Down) { dc.nudge(0, st); e.accepted = true }
           else if (e.key === Qt.Key_Left) { dc.nudge(-st, 0); e.accepted = true }
@@ -312,7 +312,7 @@ Card {
       Text { visible: !!dc.cur; width: parent.width; wrapMode: Text.Wrap; color: "#9be7ff"; font.pixelSize: 12
         text: dc.cur ? ("Picked: " + dc.numOf(dc.cur.name) + " · " + dc.cur.name + " · " + dc.logical(dc.cur).w + " × " + dc.logical(dc.cur).h + (dc.logical(dc.cur).h > dc.logical(dc.cur).w ? " (portrait)" : " (landscape)") + " · at x " + dc.curPos.x + ", y " + dc.curPos.y + (dc.dirty ? "   (not applied yet)" : "")) : "" }
       Text { visible: dc.mons.length > 1; width: parent.width; wrapMode: Text.Wrap; color: "#88ffffff"; font.pixelSize: 11
-        text: Tr.t("Click a screen to pick it, drag it (it snaps to the edges and middles of the others), or use the arrow keys (Shift = bigger steps). Nothing changes on your screens until you press Apply layout.") }
+        text: Tr.t("Click a screen to pick it, drag it (it snaps to the edges and middles of the others), or use the arrow keys (Alt = one pixel, Shift = bigger steps; holding Alt while dragging turns the edge snapping off). Nothing changes on your screens until you press Apply layout.") }
 
       // one click: line the other screens up with the middle one (a preview first, then Apply layout)
       Column { width: parent.width; spacing: 6; visible: dc.mons.length > 1
@@ -334,20 +334,24 @@ Card {
           Text { height: 28; width: 74; verticalAlignment: Text.AlignVCenter; color: "#fff"; font.pixelSize: 12; font.bold: true; text: Tr.t("Left–right (x)") }
           Chip { label: "−100"; dim: dc.lock; onClicked: dc.nudge(-100, 0) }
           Chip { label: "−10"; dim: dc.lock; onClicked: dc.nudge(-10, 0) }
+          Chip { label: "−1"; dim: dc.lock; onClicked: dc.nudge(-1, 0) }
           Rectangle { width: 76; height: 28; radius: 8; color: "#0f1118"; border.color: xin.activeFocus ? "#4CC2FF" : "#33ffffff"
             TextInput { id: xin; anchors { fill: parent; leftMargin: 6; rightMargin: 6 } verticalAlignment: TextInput.AlignVCenter; horizontalAlignment: TextInput.AlignHCenter; color: "#fff"; font.pixelSize: 12
               inputMethodHints: Qt.ImhFormattedNumbersOnly; selectByMouse: true; readOnly: dc.lock
               text: String(dc.curPos.x); onEditingFinished: { var v = parseInt(text); if (!isNaN(v)) dc.setCoord("x", Math.max(-32000, Math.min(32000, v))); else text = String(dc.curPos.x) } } }
+          Chip { label: "+1"; dim: dc.lock; onClicked: dc.nudge(1, 0) }
           Chip { label: "+10"; dim: dc.lock; onClicked: dc.nudge(10, 0) }
           Chip { label: "+100"; dim: dc.lock; onClicked: dc.nudge(100, 0) } }
         Row { spacing: 5
           Text { height: 28; width: 74; verticalAlignment: Text.AlignVCenter; color: "#fff"; font.pixelSize: 12; font.bold: true; text: Tr.t("Up–down (y)") }
           Chip { label: "−100"; dim: dc.lock; onClicked: dc.nudge(0, -100) }
           Chip { label: "−10"; dim: dc.lock; onClicked: dc.nudge(0, -10) }
+          Chip { label: "−1"; dim: dc.lock; onClicked: dc.nudge(0, -1) }
           Rectangle { width: 76; height: 28; radius: 8; color: "#0f1118"; border.color: yin.activeFocus ? "#4CC2FF" : "#33ffffff"
             TextInput { id: yin; anchors { fill: parent; leftMargin: 6; rightMargin: 6 } verticalAlignment: TextInput.AlignVCenter; horizontalAlignment: TextInput.AlignHCenter; color: "#fff"; font.pixelSize: 12
               inputMethodHints: Qt.ImhFormattedNumbersOnly; selectByMouse: true; readOnly: dc.lock
               text: String(dc.curPos.y); onEditingFinished: { var v = parseInt(text); if (!isNaN(v)) dc.setCoord("y", Math.max(-32000, Math.min(32000, v))); else text = String(dc.curPos.y) } } }
+          Chip { label: "+1"; dim: dc.lock; onClicked: dc.nudge(0, 1) }
           Chip { label: "+10"; dim: dc.lock; onClicked: dc.nudge(0, 10) }
           Chip { label: "+100"; dim: dc.lock; onClicked: dc.nudge(0, 100) } }
         Text { color: "#88ffffff"; font.pixelSize: 11; text: Tr.t("Up is smaller y. A screen can sit above or below the top line of its neighbours (negative numbers are fine).") }

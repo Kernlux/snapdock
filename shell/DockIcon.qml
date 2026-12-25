@@ -111,7 +111,7 @@ Item {
     Loader {
       id: bubbleLoader
       active: di.badge !== ""
-      anchors { right: parent.right; top: parent.top; topMargin: -2 }
+      anchors { right: parent.right; bottom: parent.bottom; bottomMargin: -2 }   // bottom-right: the Store logo has its notch in the TOP-right corner, a bubble there would cover it
       sourceComponent: Rectangle {
         height: 15; width: Math.max(15, bt.implicitWidth + 8); radius: 8; color: "#e8343a"; border.color: "#ffffff"; border.width: 1
         Text { id: bt; anchors.centerIn: parent; text: di.badge; color: "#fff"; font.pixelSize: 9; font.bold: true }
