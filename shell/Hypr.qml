@@ -22,7 +22,7 @@ QtObject {
   function safeMon(m) { return /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/.test(String(m)) ? String(m) : "" }
   function disp(req) {
     // belt and braces: the finished request may contain only the function call shapes this dock uses and no statement separators or other calls
-    if (typeof req !== "string" || req.length > 400 || !/^hl\.dsp\.[a-z_.]+\(\{[^;\n\r`\\]*\}\)$/.test(req) || /hl\.(exec|dispatch|plugin|eval|bind|config)|os\.|io\.|require|load|dofile/.test(req.replace(/^hl\.dsp\./, ""))) {
+    if (typeof req !== "string" || req.length > 400 || !/^hl\.dsp\.[a-z_.]+\(\{[^;\n\r`\\]*\}\)$/.test(req) || /hl\.(exec|dispatch|plugin|eval|bind|config)|exec_cmd|exec_raw|os\.|io\.|require|load|dofile/.test(req.replace(/^hl\.dsp\./, ""))) {
       log("hypr: REFUSED a dispatch that did not look like one of ours: " + String(req).substring(0, 80)); return
     }
     lastDispAt = Date.now(); Hyprland.dispatch(req); log("hypr: " + req); refreshSoon.restart()
