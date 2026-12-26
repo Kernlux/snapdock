@@ -183,7 +183,7 @@ case "${1:-}" in
         for d in "$src"/*/; do
           n=$(basename "$d"); case "$n" in kernlux.snapdock-*) ;; *) continue ;; esac
           [ -e "$dst/$n" ] && [ ! -f "$dst/$n/.installed-by-snapdock" ] && { echo "skipped $n: a folder with that name is already there and is not ours"; continue; }
-          rm -rf "$dst/$n.new"; cp -r "$d" "$dst/$n.new" && touch "$dst/$n.new/.installed-by-snapdock" && { rm -rf "$dst/$n"; mv "$dst/$n.new" "$dst/$n"; echo "installed $n"; }
+          stg="$(dirname "$dst")/.snapdock-stage"; mkdir -p "$stg"; chmod 700 "$stg" 2>/dev/null || true; rm -rf "$stg/$n"; cp -r "$d" "$stg/$n" && touch "$stg/$n/.installed-by-snapdock" && { rm -rf "$dst/$n"; mv "$stg/$n" "$dst/$n"; rmdir "$stg" 2>/dev/null; echo "installed $n"; }
         done
         echo "Put it on your Omarchy bar with:  omarchy bar put kernlux.snapdock-windows --section right" ;;
       remove)
@@ -245,7 +245,7 @@ print(v if v in ("a","b","c") else "a")')
         was_ours=no; [ "$(active_bar)" = "$BARID" ] && was_ours=yes
         mkdir -p "$PL"; chmod 700 "$PL" 2>/dev/null || true
         [ -e "$PL/$BARID" ] && [ ! -f "$PL/$BARID/.installed-by-snapdock" ] && die "a folder named $BARID is already there and is not SnapDock's: not touched"
-        make_copy "$PL/$BARID.new" && { rm -rf "$PL/$BARID"; mv "$PL/$BARID.new" "$PL/$BARID"; }
+        stg="$(dirname "$PL")/.snapdock-stage"; mkdir -p "$stg"; chmod 700 "$stg" 2>/dev/null || true; rm -rf "$stg/$BARID"; make_copy "$stg/$BARID" && { rm -rf "$PL/$BARID"; mv "$stg/$BARID" "$PL/$BARID"; rmdir "$stg" 2>/dev/null; }
         "$LIB/bin/snapdock" omarchy-widgets install >/dev/null 2>&1
         command -v omarchy-shell >/dev/null 2>&1 && timeout 5 omarchy-shell shell rescanPlugins >/dev/null 2>&1
         ok=no; for _ in $(seq 1 25); do omarchy bar use "$BARID" >/dev/null 2>&1 && { ok=yes; break; }; sleep 0.4; done

@@ -12,7 +12,14 @@ BarWidget {
   implicitWidth: row.implicitWidth
   implicitHeight: row.implicitHeight
 
-  Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
+  // Translated tooltips. Older Omarchy shells have no `Translations` type: it lives in its own file and is loaded here, so on those
+  // shells the widget still comes up (English) instead of failing as a whole.
+  Loader { id: strings; source: "Strings.qml"; asynchronous: false }
+  readonly property var english: ({"min": "Minimize", "max": "Maximize / restore", "snap": "Snap layouts", "unmin": "Bring back the last minimized window", "left": "Left half", "right": "Right half", "top": "Top half", "bottom": "Bottom half", "tl": "Top left", "tr": "Top right", "bl": "Bottom left", "br": "Bottom right", "third1": "Left third", "third2": "Middle third", "third3": "Right third", "twothirdsA": "Left two thirds", "twothirdsB": "Right two thirds", "nosnap": "SnapDock is not running"})
+  function tr(key) {
+    var fb = english[key] !== undefined ? english[key] : String(key)
+    return strings.item ? strings.item.t(key, fb) : fb
+  }
 
   property bool popupOpen: false
   function close() { popupOpen = false }
@@ -29,13 +36,13 @@ BarWidget {
     WidgetButton {
       bar: root.bar
       text: "\u{F06F2}"
-      tooltipText: strings.t("min")
+      tooltipText: root.tr("min")
       onPressed: function(b) { if (b === Qt.RightButton) root.winKey("unminimize"); else root.winKey("min") }
     }
     WidgetButton {
       bar: root.bar
       text: "\u{F05AF}"
-      tooltipText: strings.t("max")
+      tooltipText: root.tr("max")
       onPressed: function(b) { root.winKey("togglemax") }
     }
     WidgetButton {
@@ -43,7 +50,7 @@ BarWidget {
       bar: root.bar
       text: "\u{F0570}"
       active: root.popupOpen
-      tooltipText: strings.t("snap")
+      tooltipText: root.tr("snap")
       onPressed: function(b) { root.popupOpen = !root.popupOpen }
     }
   }
@@ -74,7 +81,7 @@ BarWidget {
             anchors.fill: parent
             anchors.margins: Style.space(6)
             textFormat: Text.PlainText
-            text: strings.t(modelData)
+            text: root.tr(modelData)
             color: Commons.Color.popups.text
             font.family: Style.font.family
             font.pixelSize: Style.font.body

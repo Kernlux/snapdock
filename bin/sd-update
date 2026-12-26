@@ -170,7 +170,9 @@ def cmd_run():
             return rc
         say("")
         say("Installed. Restarting SnapDock now (the old version stays in memory until it restarts) ...")
-        subprocess.run(["/usr/bin/systemctl", "--user", "restart", "snapdock.service"], timeout=30)
+        # the dock, then the desktop widgets (they run from the same package folder; try-restart does nothing if they are not running)
+        for verb, unit in (("restart", "snapdock.service"), ("try-restart", "snapdock-widgets.service")):
+            subprocess.run(["/usr/bin/systemctl", "--user", verb, unit], timeout=30)
         say("Done: SnapDock %s is running." % ver)
         return 0
     except Exception as e:
